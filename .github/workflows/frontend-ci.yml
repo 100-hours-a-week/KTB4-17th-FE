@@ -1,14 +1,18 @@
 name: Frontend CI
 
-#package.json은 프로젝트가 원하는 패티키 정의 , package-lock.json은 실제 어떤 버전이 설치되었는지 정의.
-#타입스크립트 검사 필요 없어서 삭제함.
-
 on:
+  push:
+    branches: [main]
   pull_request:
-    branches:
-      - dev
-
-  workflow_dispatch: #push할때마다 동작하지 않고 pr올린 경우와 수동 실행에서만 CI동작
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify account access or deploy frontend
+        required: true
+        default: verify
+        type: choice
+        options: [verify, deploy]
 
 permissions:
   contents: read
@@ -16,55 +20,158 @@ permissions:
 jobs:
   feature_ci:
     name: Feature CI
-    runs-on: ubuntu-latest #우분투 러너 사용.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      dist-artifact-id: ${{ steps.dist.outputs.artifact-id }}
 
     steps:
-      - name: Check source #코드 내려 받기
-        uses: actions/checkout@v7 #가장 최신버전 사용.
+      - name: Check source
+        uses: actions/checkout@v7
         with:
-          persist-credentials: false #코드의 인증 정보 보관 안함.
+          persist-credentials: false
+
+      - name: 배포 승인 조건 검증
+        run: python3 -m unittest discover -s ci/tests -v
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: package-lock.json # package-lock.json파일이  변경 없으면 기존 캐시된 파일 사용.
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci #package-lock.json에 적힌 의존성 설치
+        run: npm ci
 
-      #Lint검사 - 버전은 package-lock.json에 정의
-      - name: Biome Check  # js,ts 검사
-        run: npm run lint:biome # 사용하지 않는 변수, 접근이 안되는 코드,
+      - name: Biome Check
+        run: npm run lint:biome
 
       - name: HTML Lint
         run: npm run lint:html
 
-      - name: CSS Lint #stylelint
-        run: npm run lint:css #중복된 속성, 규칙 없는 거, 잘못된 속성 표시
+      - name: CSS Lint
+        run: npm run lint:css
 
-        #- name: Dependency Vulnerability Check
-        # run: npx -y audit-ci@7 --high --allowlist GHSA-vfj7-8cjw-p6xm
-
-        #단위 테스트
-      - name: Unit Test #src 아래 모든 *.test.js 실행 ( 테스트 종류가 많아서 하나씩 ci에 나열하면 매번 업데이트 해줘야함)
+      - name: Unit Test
         run: node --test "src/**/*.test.js"
 
       - name: Build
+        env:
+          VITE_DEMO_MODE: "true"
+          VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
         run: npm run build
 
+      - name: Upload validated frontend
+        id: dist
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          vars.STAR23_PRODUCTION_READY == 'true' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 3
 
-  #codeQL는 시간이 오래 걸려서 CI와 병렬로 실행됨.
-  codeql:
-    name: CodeQL Analysis  #동작환경 =우분투
+  frontend_deploy:
+    name: Deploy Frontend to Production
+    needs: feature_ci
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'verify') ||
+       (vars.STAR23_PRODUCTION_READY == 'true' &&
+        (github.event_name == 'push' ||
+         (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy'))))
     runs-on: ubuntu-latest
-    continue-on-error: true #CodeQL 결과는 리포트하되 전체 CI는 실패시키지 않음
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: frontend-seoul-production
+      cancel-in-progress: false
+      queue: max
+    env:
+      AWS_REGION: ap-northeast-2
+      S3_BUCKET: star23-frontend-549303709378-ap-northeast-2
+      CLOUDFRONT_DISTRIBUTION_ID: E1G7BV5WYTMY9F
+      FRONTEND_BUILD_DIR: dist
+      GH_TOKEN: ${{ github.token }}
+      FRONTEND_ARTIFACT_ID: ${{ needs.feature_ci.outputs.dist-artifact-id }}
+
+    steps:
+      - name: 검증한 main 소스 확인
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 최신 main 및 단일 빌드 산출물 확인
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'deploy'
+        run: python3 ci/release_guard.py --component fe --artifact-id "$FRONTEND_ARTIFACT_ID"
+
+      - name: Download validated frontend
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'deploy'
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.feature_ci.outputs.dist-artifact-id }}
+          path: ${{ env.FRONTEND_BUILD_DIR }}
+          digest-mismatch: error
+
+      - name: Check frontend entry point
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'deploy'
+        run: test -s "$FRONTEND_BUILD_DIR/index.html"
+
+      # main 브랜치 OIDC subject를 유지하기 위해 environment를 지정하지 않는다.
+      - name: AWS OIDC Authentication
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.STAR23_PROD_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify production account and destinations
+        run: |
+          set -euo pipefail
+          test "$(aws sts get-caller-identity --query Account --output text)" = 549303709378
+          aws s3api head-bucket --bucket "$S3_BUCKET" --expected-bucket-owner 549303709378
+          aws cloudfront get-distribution --id "$CLOUDFRONT_DISTRIBUTION_ID" --query 'Distribution.Status'
+
+      - name: Publish frontend assets and entry point
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'deploy'
+        run: |
+          set -euo pipefail
+          python3 ci/release_guard.py --component fe --artifact-id "$FRONTEND_ARTIFACT_ID"
+          # 기존 브라우저 세션이 참조하는 이전 assets를 보존한다.
+          aws s3 sync "$FRONTEND_BUILD_DIR/" "s3://$S3_BUCKET/" \
+            --exclude 'index.html'
+          # 모든 assets 업로드가 끝난 뒤 진입점을 게시한다.
+          aws s3 cp "$FRONTEND_BUILD_DIR/index.html" "s3://$S3_BUCKET/index.html" \
+            --cache-control 'no-cache'
+
+      - name: Invalidate CloudFront and wait
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'deploy'
+        run: |
+          set -euo pipefail
+          FRONTEND_INVALIDATION_ID="$(aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths '/*' --query 'Invalidation.Id' --output text)"
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --id "$FRONTEND_INVALIDATION_ID"
+
+  # CodeQL은 검증·배포와 병렬로 실행하며 결과를 비차단으로 보고한다.
+  codeql:
+    name: CodeQL Analysis
+    runs-on: ubuntu-latest
+    continue-on-error: true
 
     permissions:
       contents: read
       actions: read
-      security-events: write #보안 검사 결과 등록용
+      security-events: write
 
     steps:
       - name: Checkout source
