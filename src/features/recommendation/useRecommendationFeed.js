@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { apiErrorMessage } from "../../shared/api/errorMessages.js";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  API_ERROR_MESSAGES,
+  apiErrorMessage,
+} from "../../shared/api/errorMessages.js";
 import * as recommendationApi from "./api.js";
 import { mapRecommendationItem } from "./mapRecommendationItem.js";
 import {
@@ -11,500 +14,407 @@ import {
   nextRecommendationImageRefreshAt,
 } from "./recommendationRefresh.js";
 
-const emptyPage = () => ({
+const READY_REMAINING_COUNT = 60;
+const {
+  RECOMMENDATION_FEED_LOAD_FAILED,
+  RECOMMENDATION_BATCH_TRANSITION_FAILED,
+} = API_ERROR_MESSAGES;
+
+const emptyView = {
+  feed: initialRecommendationFeedState,
+  pageInfo: null,
+  pageCount: 0,
   batchId: null,
-  nextCursor: null,
-  hasNext: false,
-});
+};
 
-function mapItems(result, excludedUserIds) {
-  const receivedAt = Date.now();
-  return (Array.isArray(result?.items) ? result.items : [])
-    .map((item) => mapRecommendationItem(item, receivedAt))
-    .filter((item) => item && !excludedUserIds?.has(item.id));
-}
-
-function rememberItems(seenUserIds, items) {
-  for (const item of items) {
-    if (item?.id != null) seenUserIds.add(item.id);
-  }
-}
-
-function createHiddenUserIds(excludedUserIds, seenUserIds) {
-  return new Set([...excludedUserIds, ...seenUserIds]);
-}
-
-function pageFromResult(batchId, result) {
+function batchScope(id = null) {
   return {
-    batchId,
-    nextCursor: result?.pageInfo?.nextCursor || null,
-    hasNext: Boolean(result?.pageInfo?.hasNext),
+    id,
+    dismissedUsers: new Set(),
+    pageRequest: null,
+    readyStatus: "idle",
+    autoTransitionAttempted: false,
   };
 }
 
+function isUnavailable(error) {
+  return error?.status === 404 && error?.code === "RESOURCE_NOT_AVAILABLE";
+}
+
+async function requestPage(batchId, cursor) {
+  const result = await recommendationApi.recommendationItems(batchId, cursor);
+  const receivedAt = Date.now();
+  const { pageInfo } = result;
+  if (
+    pageInfo.hasNext &&
+    (pageInfo.nextCursor == null || pageInfo.nextCursor === cursor)
+  ) {
+    const code = "INVALID_RECOMMENDATION_CURSOR";
+    throw Object.assign(new Error(code), { code });
+  }
+  return {
+    items: result.items
+      .map((item) => mapRecommendationItem(item, receivedAt))
+      .filter(Boolean),
+    pageInfo,
+  };
+}
+
+function eligibleItems(items, batch, existingItems = []) {
+  const ids = new Set(existingItems.map((item) => item.id));
+  return items.filter((item) => {
+    if (ids.has(item.id) || batch.dismissedUsers.has(item.id)) return false;
+    ids.add(item.id);
+    return true;
+  });
+}
+
 export function useRecommendationFeed({ enabled, isHome }) {
-  const [feedState, dispatch] = useReducer(
-    recommendationFeedReducer,
-    initialRecommendationFeedState,
-  );
-  const { recommendations, currentIndex, exhausted } = feedState;
+  const [view, setView] = useState(emptyView);
   const [status, setStatus] = useState("idle");
-  const [error, setError] = useState("");
-  const [page, setPage] = useState(emptyPage);
-  const [refreshing, setRefreshing] = useState(false);
-  const [nextBatchReady, setNextBatchReady] = useState(false);
+  const [failure, setFailure] = useState(null);
+  const [transitioning, setTransitioning] = useState(false);
   const [revalidationRetryAt, setRevalidationRetryAt] = useState(null);
-  const requestRef = useRef(0);
-  const moreRequestRef = useRef(null);
-  const moreRequestPromiseRef = useRef(null);
-  const revalidationRequestRef = useRef(null);
-  const preparedBatchRef = useRef(null);
-  const prepareBatchRequestRef = useRef(null);
-  const knownEligibleUsersRef = useRef(new Map());
-  const feedStateRef = useRef(feedState);
-  const pageRef = useRef(page);
+  const viewRef = useRef(emptyView);
+  const batchRef = useRef(batchScope());
+  const syncRequestRef = useRef(null);
+  const transitionRequestRef = useRef(null);
   const enabledRef = useRef(enabled);
   const wasHomeRef = useRef(isHome);
-  const excludedUserIdsRef = useRef(new Set());
-  const seenUserIdsRef = useRef(new Set());
-  const sessionRef = useRef(0);
-  feedStateRef.current = feedState;
-  pageRef.current = page;
   enabledRef.current = enabled;
 
-  const rememberKnownUsers = useCallback((items) => {
-    for (const item of items) {
-      if (item?.id != null) knownEligibleUsersRef.current.set(item.id, item);
-    }
+  // User actions and request completions can occur before React renders again.
+  const updateView = useCallback((update) => {
+    const next = update(viewRef.current);
+    viewRef.current = next;
+    setView(next);
   }, []);
 
-  const load = useCallback(
-    async ({ createIfMissing = true } = {}) => {
-      const requestId = requestRef.current + 1;
-      requestRef.current = requestId;
-      revalidationRequestRef.current = null;
-      moreRequestRef.current = null;
-      moreRequestPromiseRef.current = null;
-      preparedBatchRef.current = null;
-      prepareBatchRequestRef.current = null;
-      setNextBatchReady(false);
-      dispatch({ type: "replace", items: [] });
-      pageRef.current = emptyPage();
-      setPage(pageRef.current);
-      setRefreshing(false);
+  const selectBatch = useCallback(
+    (id = null) => {
+      const batch = batchScope(id);
+      batchRef.current = batch;
+      updateView(() => ({ ...emptyView, batchId: id }));
       setRevalidationRetryAt(null);
-      setStatus("loading");
-      setError("");
-      try {
-        let batch = await recommendationApi.activeBatch();
-        let batchId = batch?.batchId;
-        if (requestId !== requestRef.current || !enabledRef.current) return;
-        if (!batchId && createIfMissing) {
-          const created = await recommendationApi.createRecommendationBatch();
-          batchId = created?.batchId;
-          if (requestId !== requestRef.current || !enabledRef.current) return;
-          if (!batchId) {
-            batch = await recommendationApi.activeBatch();
-            batchId = batch?.batchId;
-          }
-        }
-        if (!batchId) {
-          if (requestId === requestRef.current) {
-            dispatch({ type: "replace", items: [], exhausted: true });
-            pageRef.current = emptyPage();
-            setPage(pageRef.current);
-            setRevalidationRetryAt(null);
-          }
-          return;
-        }
-        const result = await recommendationApi.recommendationItems(batchId);
-        const items = mapItems(result, excludedUserIdsRef.current);
-        if (requestId === requestRef.current) {
-          rememberItems(seenUserIdsRef.current, items);
-          rememberKnownUsers(items);
-          dispatch({
-            type: "replace",
-            items,
-            exhausted: items.length === 0 && !result?.pageInfo?.hasNext,
-          });
-          pageRef.current = pageFromResult(batchId, result);
-          setPage(pageRef.current);
-          setRevalidationRetryAt(null);
-        }
-      } catch (requestError) {
-        if (requestId === requestRef.current)
-          setError(
-            apiErrorMessage(
-              requestError,
-              "추천 목록을 불러오지 못했어요. 연결을 확인한 뒤 다시 시도해 주세요.",
-            ),
-          );
-      } finally {
-        if (requestId === requestRef.current) setStatus("ready");
-      }
+      return batch;
     },
-    [rememberKnownUsers],
+    [updateView],
   );
 
-  const reloadAfterPreferences = useCallback(() => {
-    knownEligibleUsersRef.current.clear();
-    return load({ createIfMissing: false });
-  }, [load]);
+  const isCurrentBatch = useCallback(
+    (batch) => enabledRef.current && batchRef.current === batch,
+    [],
+  );
 
-  const loadMore = useCallback(() => {
-    if (moreRequestPromiseRef.current) return moreRequestPromiseRef.current;
-    const currentPage = pageRef.current;
-    if (!currentPage.batchId || !currentPage.hasNext || !currentPage.nextCursor)
-      return Promise.resolve(false);
-    const requestId = requestRef.current;
-    moreRequestRef.current = requestId;
-    let request;
-    request = (async () => {
-      try {
-        const seenCursors = new Set();
-        let cursor = currentPage.nextCursor;
-        let result;
-        let items;
-        while (true) {
-          const cursorKey = String(cursor);
-          if (seenCursors.has(cursorKey)) break;
-          seenCursors.add(cursorKey);
-          result = await recommendationApi.recommendationItems(
-            currentPage.batchId,
-            cursor,
-          );
-          if (requestId !== requestRef.current || !enabledRef.current)
-            return false;
-          items = mapItems(result, excludedUserIdsRef.current);
-          const nextCursor = result?.pageInfo?.nextCursor;
-          if (
-            items.length > 0 ||
-            !result?.pageInfo?.hasNext ||
-            nextCursor == null ||
-            seenCursors.has(String(nextCursor))
-          )
-            break;
-          cursor = nextCursor;
-        }
-        rememberItems(seenUserIdsRef.current, items);
-        rememberKnownUsers(items);
-        pageRef.current = pageFromResult(currentPage.batchId, result);
-        setPage(pageRef.current);
-        if (items.length > 0) {
-          dispatch({ type: "append", items });
-        } else if (
-          feedStateRef.current.recommendations.length === 0 &&
-          !pageRef.current.hasNext
-        ) {
-          dispatch({ type: "replace", items: [], exhausted: true });
-        }
-        return items.length > 0;
-      } catch (requestError) {
-        if (requestId === requestRef.current)
-          setError(
-            apiErrorMessage(
-              requestError,
-              "추천 목록을 불러오지 못했어요. 연결을 확인한 뒤 다시 시도해 주세요.",
-            ),
-          );
+  const dispatch = useCallback(
+    (action) =>
+      updateView((current) => ({
+        ...current,
+        feed: recommendationFeedReducer(current.feed, action),
+      })),
+    [updateView],
+  );
+
+  const readPage = useCallback(
+    async (batch, previousPage = null) => {
+      const result = await requestPage(batch.id, previousPage?.nextCursor);
+      if (!isCurrentBatch(batch) || viewRef.current.pageInfo !== previousPage) {
         return false;
-      } finally {
-        if (moreRequestRef.current === requestId) moreRequestRef.current = null;
-        if (moreRequestPromiseRef.current === request)
-          moreRequestPromiseRef.current = null;
-      }
-    })();
-    moreRequestPromiseRef.current = request;
-    return request;
-  }, [rememberKnownUsers]);
-
-  const prepareNextBatch = useCallback(() => {
-    if (preparedBatchRef.current) return Promise.resolve(true);
-    if (prepareBatchRequestRef.current) return prepareBatchRequestRef.current;
-
-    const currentPage = pageRef.current;
-    if (!currentPage.batchId) return Promise.resolve(false);
-
-    const requestId = requestRef.current + 1;
-    requestRef.current = requestId;
-    revalidationRequestRef.current = null;
-    moreRequestRef.current = null;
-    moreRequestPromiseRef.current = null;
-
-    let request;
-    request = (async () => {
-      try {
-        const created = await recommendationApi.createRecommendationBatch();
-        if (requestId !== requestRef.current || !enabledRef.current)
-          return false;
-
-        const batchId = created?.batchId;
-        if (!batchId) {
-          const currentRecommendations = feedStateRef.current.recommendations;
-          rememberKnownUsers(currentRecommendations);
-          const currentUserId =
-            currentRecommendations[feedStateRef.current.currentIndex]?.id;
-          const alternatives = Array.from(
-            knownEligibleUsersRef.current.values(),
-          ).filter(
-            (item) =>
-              item.id !== currentUserId &&
-              !excludedUserIdsRef.current.has(item.id),
-          );
-          preparedBatchRef.current = {
-            items: alternatives,
-            page: currentPage,
-          };
-          setNextBatchReady(true);
-          return true;
-        }
-
-        const currentUserId =
-          feedStateRef.current.recommendations[
-            feedStateRef.current.currentIndex
-          ]?.id;
-        const seenCursors = new Set();
-        let cursor = null;
-        let fallback = null;
-        let lastResort = null;
-        let result = null;
-
-        while (true) {
-          result = await recommendationApi.recommendationItems(batchId, cursor);
-          if (requestId !== requestRef.current || !enabledRef.current)
-            return false;
-
-          const items = mapItems(result, excludedUserIdsRef.current);
-          rememberKnownUsers(items);
-          const unseenItems = items.filter(
-            (item) => !seenUserIdsRef.current.has(item.id),
-          );
-
-          if (unseenItems.length > 0) {
-            preparedBatchRef.current = {
-              items: unseenItems,
-              page: pageFromResult(batchId, result),
-            };
-            setNextBatchReady(true);
-            return true;
-          }
-
-          if (!lastResort && items.length > 0) {
-            lastResort = {
-              items,
-              page: pageFromResult(batchId, result),
-            };
-          }
-          if (!fallback && items.length > 0) {
-            const alternatives = items.filter(
-              (item) => item.id !== currentUserId,
-            );
-            if (alternatives.length > 0)
-              fallback = {
-                items: alternatives,
-                page: pageFromResult(batchId, result),
-              };
-          }
-
-          const nextCursor = result?.pageInfo?.nextCursor;
-          if (!result?.pageInfo?.hasNext || nextCursor == null) break;
-          const cursorKey = String(nextCursor);
-          if (seenCursors.has(cursorKey)) break;
-          seenCursors.add(cursorKey);
-          cursor = nextCursor;
-        }
-
-        // The backend can return the same eligible users in every newly
-        // generated batch. Keep the feed moving by cycling through those
-        // users after preferring every not-yet-seen candidate.
-        preparedBatchRef.current = fallback ||
-          lastResort || {
-            items: [],
-            page: pageFromResult(batchId, result),
-          };
-        setNextBatchReady(true);
-        return true;
-      } catch {
-        return false;
-      } finally {
-        if (prepareBatchRequestRef.current === request)
-          prepareBatchRequestRef.current = null;
-      }
-    })();
-    prepareBatchRequestRef.current = request;
-    return request;
-  }, [rememberKnownUsers]);
-
-  const activatePreparedBatch = useCallback(() => {
-    const prepared = preparedBatchRef.current;
-    if (!prepared) return false;
-
-    preparedBatchRef.current = null;
-    setNextBatchReady(false);
-    const items = prepared.items.filter(
-      (item) => !excludedUserIdsRef.current.has(item.id),
-    );
-    rememberItems(seenUserIdsRef.current, items);
-    dispatch({
-      type: "replace",
-      items,
-      exhausted: items.length === 0,
-    });
-    pageRef.current = prepared.page;
-    setPage(prepared.page);
-    setError("");
-    setRevalidationRetryAt(null);
-    return true;
-  }, []);
-
-  const refresh = useCallback(async () => {
-    const requestId = requestRef.current + 1;
-    requestRef.current = requestId;
-    revalidationRequestRef.current = null;
-    moreRequestRef.current = null;
-    moreRequestPromiseRef.current = null;
-    preparedBatchRef.current = null;
-    prepareBatchRequestRef.current = null;
-    setNextBatchReady(false);
-    setRefreshing(true);
-    setError("");
-    try {
-      const created = await recommendationApi.createRecommendationBatch();
-      const batchId = created?.batchId;
-      if (!batchId) {
-        if (requestId === requestRef.current) {
-          dispatch({ type: "replace", items: [], exhausted: true });
-          pageRef.current = emptyPage();
-          setPage(pageRef.current);
-          setRevalidationRetryAt(null);
-        }
-        return 0;
       }
 
-      const hiddenUserIds = createHiddenUserIds(
-        excludedUserIdsRef.current,
-        seenUserIdsRef.current,
-      );
-      let result = await recommendationApi.recommendationItems(batchId);
-      let items = mapItems(result, hiddenUserIds);
-      const seenCursors = new Set();
-      while (
-        items.length === 0 &&
-        result?.pageInfo?.hasNext &&
-        result?.pageInfo?.nextCursor != null
-      ) {
-        const cursor = String(result.pageInfo.nextCursor);
-        if (seenCursors.has(cursor)) break;
-        seenCursors.add(cursor);
-        result = await recommendationApi.recommendationItems(batchId, cursor);
-        if (requestId !== requestRef.current || !enabledRef.current) return 0;
-        items = mapItems(result, hiddenUserIds);
-      }
-      if (requestId === requestRef.current) {
-        rememberItems(seenUserIdsRef.current, items);
-        rememberKnownUsers(items);
-        dispatch({
-          type: "replace",
-          items,
-          exhausted: items.length === 0 && !result?.pageInfo?.hasNext,
-        });
-        pageRef.current = pageFromResult(batchId, result);
-        setPage(pageRef.current);
-        setRevalidationRetryAt(null);
-      }
-      return items.length;
-    } finally {
-      if (requestId === requestRef.current) setRefreshing(false);
-    }
-  }, [rememberKnownUsers]);
-
-  const revalidate = useCallback(() => {
-    if (preparedBatchRef.current) return Promise.resolve(true);
-    if (prepareBatchRequestRef.current) return prepareBatchRequestRef.current;
-    if (revalidationRequestRef.current) return revalidationRequestRef.current;
-
-    const requestId = requestRef.current;
-    const request = (async () => {
-      const targetCount = Math.max(
-        feedStateRef.current.recommendations.length,
-        1,
-      );
-      const batch = await recommendationApi.activeBatch();
-      const batchId = batch?.batchId;
-      if (requestId !== requestRef.current || !enabledRef.current) return false;
-      if (!batchId) {
-        dispatch({ type: "replace", items: [], exhausted: true });
-        pageRef.current = emptyPage();
-        setPage(pageRef.current);
-        setError("");
-        setRevalidationRetryAt(null);
-        return true;
-      }
-
-      const items = [];
-      const seenCursors = new Set();
-      let cursor = null;
-      let result = null;
-      while (items.length < targetCount) {
-        result = await recommendationApi.recommendationItems(batchId, cursor);
-        items.push(...mapItems(result, excludedUserIdsRef.current));
-        const nextCursor = result?.pageInfo?.nextCursor || null;
-        if (!result?.pageInfo?.hasNext) break;
-        if (!nextCursor || seenCursors.has(nextCursor))
-          throw new Error("Invalid recommendation pagination cursor");
-        seenCursors.add(nextCursor);
-        cursor = nextCursor;
-      }
-
-      if (requestId !== requestRef.current || !enabledRef.current) return false;
-      const visibleItems = items.filter(
-        (item) => !excludedUserIdsRef.current.has(item.id),
-      );
-      rememberItems(seenUserIdsRef.current, visibleItems);
-      rememberKnownUsers(visibleItems);
-      dispatch({
-        type: "revalidate",
-        items: visibleItems,
-      });
-      pageRef.current = pageFromResult(batchId, result);
-      setPage(pageRef.current);
-      setError("");
+      updateView((current) => ({
+        ...current,
+        feed: recommendationFeedReducer(current.feed, {
+          type: previousPage ? "append" : "replace",
+          items: eligibleItems(
+            result.items,
+            batch,
+            previousPage ? current.feed.recommendations : [],
+          ),
+        }),
+        pageInfo: result.pageInfo,
+        pageCount: current.pageCount + 1,
+      }));
       setRevalidationRetryAt(null);
       return true;
-    })()
-      .catch(() => {
-        if (requestId === requestRef.current && enabledRef.current)
-          setRevalidationRetryAt(Date.now() + IMAGE_REFRESH_FALLBACK_MS);
+    },
+    [isCurrentBatch, updateView],
+  );
+
+  const revalidatePages = useCallback(
+    async (batch, snapshot, isCurrentRequest) => {
+      const items = [];
+      let pageInfo = null;
+      let pageCount = 0;
+      while (pageCount < snapshot.pageCount) {
+        const result = await requestPage(batch.id, pageInfo?.nextCursor);
+        if (!isCurrentRequest() || !isCurrentBatch(batch)) return;
+        items.push(...result.items);
+        pageInfo = result.pageInfo;
+        pageCount += 1;
+        if (!pageInfo.hasNext) break;
+      }
+
+      // An older refresh must not overwrite a page appended in the meantime.
+      const currentView = viewRef.current;
+      if (currentView.feed.exhausted) return;
+      if (batch.pageRequest || currentView.pageInfo !== snapshot.pageInfo) {
+        setRevalidationRetryAt(Date.now() + IMAGE_REFRESH_FALLBACK_MS);
+        return;
+      }
+
+      updateView((current) => ({
+        ...current,
+        feed: recommendationFeedReducer(current.feed, {
+          type: "revalidate",
+          items: eligibleItems(items, batch),
+        }),
+        pageInfo,
+        pageCount,
+      }));
+      setRevalidationRetryAt(null);
+    },
+    [isCurrentBatch, updateView],
+  );
+
+  const loadActive = useCallback(
+    ({ reset = false, refresh = false, retryFirstPage = false } = {}) => {
+      if (!enabledRef.current) return Promise.resolve(false);
+      if (syncRequestRef.current && !reset)
+        return syncRequestRef.current.promise;
+
+      if (reset) selectBatch();
+      const request = {};
+      syncRequestRef.current = request;
+      const isCurrentRequest = () =>
+        enabledRef.current && syncRequestRef.current === request;
+
+      if (!viewRef.current.pageInfo) setStatus("loading");
+      if (!refresh || reset) setFailure(null);
+
+      request.promise = (async () => {
+        let stage = "active";
+        try {
+          // Another tab can replace the ACTIVE between the POST and the GET.
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            stage = "active";
+            const batchId =
+              attempt === 0 && retryFirstPage
+                ? batchRef.current.id
+                : (await recommendationApi.activeBatch())?.batchId;
+            if (!isCurrentRequest()) return false;
+            if (batchId == null) {
+              selectBatch();
+              setFailure(null);
+              return true;
+            }
+
+            const batch =
+              batchRef.current.id === batchId
+                ? batchRef.current
+                : selectBatch(batchId);
+            const snapshot = viewRef.current;
+            stage = "page";
+            try {
+              if (!snapshot.pageInfo) {
+                await readPage(batch);
+                if (isCurrentRequest()) setFailure(null);
+              } else if (refresh && !snapshot.feed.exhausted) {
+                await revalidatePages(batch, snapshot, isCurrentRequest);
+              }
+              return isCurrentRequest();
+            } catch (error) {
+              if (!isCurrentRequest()) return false;
+              if (!isUnavailable(error) || attempt > 0) throw error;
+              selectBatch();
+              setStatus("loading");
+            }
+          }
+        } catch (error) {
+          if (isCurrentRequest()) {
+            if (refresh && viewRef.current.pageInfo) {
+              setRevalidationRetryAt(Date.now() + IMAGE_REFRESH_FALLBACK_MS);
+            } else {
+              setFailure({
+                stage,
+                message: apiErrorMessage(
+                  error,
+                  RECOMMENDATION_FEED_LOAD_FAILED,
+                ),
+              });
+            }
+          }
+        } finally {
+          if (isCurrentRequest()) {
+            syncRequestRef.current = null;
+            setStatus("ready");
+          }
+        }
+        return false;
+      })();
+      return request.promise;
+    },
+    [readPage, revalidatePages, selectBatch],
+  );
+
+  const loadMore = useCallback(() => {
+    const batch = batchRef.current;
+    const { pageInfo } = viewRef.current;
+    if (batch.id == null || !pageInfo?.hasNext || transitionRequestRef.current)
+      return Promise.resolve(false);
+    if (batch.pageRequest) return batch.pageRequest;
+
+    setFailure((current) => (current?.stage === "page" ? null : current));
+    batch.pageRequest = readPage(batch, pageInfo)
+      .catch((error) => {
+        if (!isCurrentBatch(batch) || transitionRequestRef.current)
+          return false;
+        if (isUnavailable(error)) return loadActive({ reset: true });
+        setFailure({
+          stage: "page",
+          message: apiErrorMessage(error, RECOMMENDATION_FEED_LOAD_FAILED),
+        });
         return false;
       })
       .finally(() => {
-        if (revalidationRequestRef.current === request)
-          revalidationRequestRef.current = null;
+        batch.pageRequest = null;
       });
-    revalidationRequestRef.current = request;
-    return request;
-  }, [rememberKnownUsers]);
+    return batch.pageRequest;
+  }, [isCurrentBatch, loadActive, readPage]);
+
+  const prepareNextBatch = useCallback(
+    async (batch) => {
+      if (batch.readyStatus !== "idle" || transitionRequestRef.current) return;
+      batch.readyStatus = "preparing";
+      try {
+        const ready = await recommendationApi.prepareReadyBatch();
+        if (isCurrentBatch(batch)) {
+          batch.readyStatus = ready?.batchId != null ? "ready" : "unavailable";
+        }
+      } catch (error) {
+        if (!isCurrentBatch(batch)) return;
+        batch.readyStatus = "unavailable";
+        if (isUnavailable(error) && !transitionRequestRef.current) {
+          await loadActive({ reset: true });
+        }
+      }
+    },
+    [isCurrentBatch, loadActive],
+  );
+
+  const requestNextBatch = useCallback(
+    ({ automatic = false } = {}) => {
+      if (transitionRequestRef.current)
+        return transitionRequestRef.current.promise;
+      if (!enabledRef.current) return Promise.resolve(null);
+
+      const batch = batchRef.current;
+      const { feed, pageInfo } = viewRef.current;
+      const currentPerson = feed.recommendations[feed.currentIndex];
+      if (batch.id == null) return loadActive();
+      if (!pageInfo) return loadActive({ retryFirstPage: true });
+      if (!automatic && currentPerson && feed.currentIndex > 0)
+        return Promise.resolve(null);
+      if (!automatic && !currentPerson && pageInfo.hasNext) return loadMore();
+      if (automatic) {
+        if (
+          !feed.exhausted ||
+          pageInfo.hasNext ||
+          batch.autoTransitionAttempted
+        )
+          return Promise.resolve(null);
+        batch.autoTransitionAttempted = true;
+      }
+
+      // Suspend a background refresh while the server may change the ACTIVE ID.
+      syncRequestRef.current = null;
+      const request = {};
+      transitionRequestRef.current = request;
+      const isCurrentRequest = () =>
+        enabledRef.current && transitionRequestRef.current === request;
+      setTransitioning(true);
+      setFailure((current) =>
+        current?.stage === "transition" ? null : current,
+      );
+
+      request.promise = (async () => {
+        let stage = "transition";
+        try {
+          const result = await recommendationApi.transitionBatch(batch.id);
+          if (!isCurrentRequest()) return null;
+          if (result == null) return "unavailable";
+
+          const activeBatch = selectBatch(result.batchId);
+          setFailure(null);
+          stage = "page";
+          await readPage(activeBatch);
+          return null;
+        } catch (error) {
+          if (!isCurrentRequest()) return null;
+          if (isUnavailable(error)) {
+            await loadActive({ reset: true });
+            return null;
+          }
+          const message = apiErrorMessage(
+            error,
+            stage === "transition"
+              ? RECOMMENDATION_BATCH_TRANSITION_FAILED
+              : RECOMMENDATION_FEED_LOAD_FAILED,
+          );
+          if (stage === "transition" && currentPerson) return { message };
+          setFailure({ stage, message });
+          return null;
+        } finally {
+          if (isCurrentRequest()) {
+            transitionRequestRef.current = null;
+            setTransitioning(false);
+          }
+        }
+      })();
+      return request.promise;
+    },
+    [loadActive, loadMore, readPage, selectBatch],
+  );
+
+  const retry = useCallback(() => {
+    if (failure?.stage === "transition") return requestNextBatch();
+    if (failure?.stage === "page" && batchRef.current.id != null) {
+      return viewRef.current.pageInfo
+        ? loadMore()
+        : loadActive({ retryFirstPage: true });
+    }
+    return loadActive();
+  }, [failure, loadActive, loadMore, requestNextBatch]);
+
+  const reloadAfterPreferences = useCallback(() => {
+    transitionRequestRef.current = null;
+    setTransitioning(false);
+    return loadActive({ reset: true });
+  }, [loadActive]);
+
+  const revalidate = useCallback(() => {
+    if (transitionRequestRef.current)
+      return transitionRequestRef.current.promise;
+    return loadActive({ refresh: true });
+  }, [loadActive]);
 
   useEffect(() => {
     if (!enabled) {
-      excludedUserIdsRef.current.clear();
-      seenUserIdsRef.current.clear();
-      knownEligibleUsersRef.current.clear();
-      dispatch({ type: "replace", items: [] });
-      pageRef.current = emptyPage();
-      setPage(pageRef.current);
-      setError("");
+      selectBatch();
+      setFailure(null);
       setStatus("idle");
-      setRevalidationRetryAt(null);
-      setNextBatchReady(false);
+      setTransitioning(false);
       return undefined;
     }
-    void load();
+    if (batchRef.current.id == null && viewRef.current.batchId != null)
+      selectBatch();
+    void loadActive();
     return () => {
-      requestRef.current += 1;
-      sessionRef.current += 1;
+      syncRequestRef.current = null;
+      transitionRequestRef.current = null;
+      batchRef.current = batchScope();
     };
-  }, [enabled, load]);
+  }, [enabled, loadActive, selectBatch]);
 
   useEffect(() => {
     const wasHome = wasHomeRef.current;
@@ -512,8 +422,55 @@ export function useRecommendationFeed({ enabled, isHome }) {
     if (enabled && isHome && !wasHome && status === "ready") void revalidate();
   }, [enabled, isHome, revalidate, status]);
 
+  const { feed, pageInfo } = view;
+  const { recommendations, currentIndex, exhausted } = feed;
+  const hasNext = Boolean(pageInfo?.hasNext);
+  const activeOnHome =
+    enabled && isHome && status === "ready" && !transitioning;
+  const waitingToTransition =
+    activeOnHome &&
+    pageInfo != null &&
+    exhausted &&
+    !hasNext &&
+    !batchRef.current.autoTransitionAttempted;
+
   useEffect(() => {
-    if (!enabled || !isHome || status !== "ready") return undefined;
+    if (
+      activeOnHome &&
+      pageInfo &&
+      Number.isInteger(pageInfo.remainingCount) &&
+      pageInfo.remainingCount <= READY_REMAINING_COUNT
+    ) {
+      void prepareNextBatch(batchRef.current);
+    }
+  }, [activeOnHome, pageInfo, prepareNextBatch]);
+
+  useEffect(() => {
+    if (
+      activeOnHome &&
+      pageInfo?.hasNext &&
+      !failure &&
+      recommendations.length - currentIndex <= 2
+    ) {
+      void loadMore();
+    }
+  }, [
+    activeOnHome,
+    currentIndex,
+    failure,
+    loadMore,
+    pageInfo,
+    recommendations.length,
+  ]);
+
+  useEffect(() => {
+    if (activeOnHome && pageInfo && exhausted && !hasNext) {
+      void requestNextBatch({ automatic: true });
+    }
+  }, [activeOnHome, exhausted, hasNext, pageInfo, requestNextBatch]);
+
+  useEffect(() => {
+    if (!activeOnHome || exhausted) return undefined;
     const refreshAt = nextRecommendationImageRefreshAt(recommendations);
     if (refreshAt == null) return undefined;
     const scheduledAt = Math.max(refreshAt, revalidationRetryAt || 0);
@@ -523,20 +480,23 @@ export function useRecommendationFeed({ enabled, isHome }) {
     );
     return () => window.clearTimeout(timer);
   }, [
-    enabled,
-    isHome,
+    activeOnHome,
+    exhausted,
     recommendations,
     revalidate,
     revalidationRetryAt,
-    status,
   ]);
 
   useEffect(() => {
-    if (!enabled || !isHome || status !== "ready") return undefined;
+    if (!activeOnHome) return undefined;
     const refreshIfExpired = () => {
-      if (document.visibilityState !== "visible") return;
+      if (
+        document.visibilityState !== "visible" ||
+        viewRef.current.feed.exhausted
+      )
+        return;
       const refreshAt = nextRecommendationImageRefreshAt(
-        feedStateRef.current.recommendations,
+        viewRef.current.feed.recommendations,
       );
       const retryAt = revalidationRetryAt || 0;
       if (refreshAt != null && refreshAt <= Date.now() && retryAt <= Date.now())
@@ -553,45 +513,64 @@ export function useRecommendationFeed({ enabled, isHome }) {
       window.removeEventListener("focus", refreshIfExpired);
       window.removeEventListener("pageshow", handlePageShow);
     };
-  }, [enabled, isHome, revalidate, revalidationRetryAt, status]);
+  }, [activeOnHome, revalidate, revalidationRetryAt]);
 
-  const advance = useCallback(() => {
-    dispatch({ type: "advance" });
-  }, []);
+  const move = useCallback(
+    (type, batchId, userId) => {
+      const { feed, batchId: currentBatchId } = viewRef.current;
+      if (
+        transitionRequestRef.current ||
+        currentBatchId !== batchId ||
+        feed.recommendations[feed.currentIndex]?.id !== userId
+      )
+        return;
+      dispatch({ type });
+    },
+    [dispatch],
+  );
+  const advance = useCallback(
+    (batchId, userId) => move("advance", batchId, userId),
+    [move],
+  );
+  const retreat = useCallback(
+    (batchId, userId) => move("retreat", batchId, userId),
+    [move],
+  );
 
-  const retreat = useCallback(() => {
-    dispatch({ type: "retreat" });
-  }, []);
+  const dismiss = useCallback(
+    (userId, batchId) => {
+      const batch = batchRef.current;
+      if (!enabledRef.current || batch.id !== batchId) return;
+      batch.dismissedUsers.add(userId);
+      dispatch({ type: "dismiss", userId });
+    },
+    [dispatch],
+  );
 
-  const dismiss = useCallback((userId) => {
-    if (userId != null) excludedUserIdsRef.current.add(userId);
-    dispatch({ type: "dismiss", userId });
-  }, []);
-
-  const pass = useCallback(async (userId) => {
-    const session = sessionRef.current;
-    await recommendationApi.saveRecommendationPass(userId);
-    if (!enabledRef.current || session !== sessionRef.current) return false;
-    excludedUserIdsRef.current.add(userId);
-    dispatch({ type: "dismiss", userId });
-    return true;
-  }, []);
+  const pass = useCallback(
+    async (userId) => {
+      const batch = batchRef.current;
+      await recommendationApi.saveRecommendationPass(userId);
+      if (!isCurrentBatch(batch)) return false;
+      dismiss(userId, batch.id);
+      return true;
+    },
+    [dismiss, isCurrentBatch],
+  );
 
   return {
+    batchId: view.batchId,
     recommendations,
     currentIndex,
-    exhausted,
-    hasNext: page.hasNext,
+    hasNext,
     status,
-    error,
-    refreshing,
-    load,
+    error: failure?.message ?? "",
+    transitioning: transitioning || waitingToTransition,
+    load: loadActive,
+    retry,
     reloadAfterPreferences,
     loadMore,
-    refresh,
-    prepareNextBatch,
-    activatePreparedBatch,
-    nextBatchReady,
+    requestNextBatch,
     revalidate,
     advance,
     retreat,

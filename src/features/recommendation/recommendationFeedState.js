@@ -10,7 +10,7 @@ export function recommendationFeedReducer(state, action) {
       return {
         recommendations: action.items,
         currentIndex: 0,
-        exhausted: Boolean(action.exhausted),
+        exhausted: false,
       };
     case "append":
       if (action.items.length === 0) return state;
@@ -20,6 +20,7 @@ export function recommendationFeedReducer(state, action) {
         exhausted: false,
       };
     case "revalidate": {
+      if (state.exhausted) return state;
       const currentUserId =
         state.recommendations[state.currentIndex]?.id ?? null;
       const matchingIndex = action.items.findIndex(
@@ -32,15 +33,23 @@ export function recommendationFeedReducer(state, action) {
       return {
         recommendations: action.items,
         currentIndex,
-        exhausted: action.items.length === 0,
+        exhausted: false,
       };
     }
-    case "advance":
-      return { ...state, currentIndex: state.currentIndex + 1 };
+    case "advance": {
+      if (state.currentIndex >= state.recommendations.length) return state;
+      const currentIndex = state.currentIndex + 1;
+      return {
+        ...state,
+        currentIndex,
+        exhausted: currentIndex === state.recommendations.length,
+      };
+    }
     case "retreat":
       return {
         ...state,
         currentIndex: Math.max(state.currentIndex - 1, 0),
+        exhausted: false,
       };
     case "dismiss": {
       const dismissedIndex =
@@ -55,19 +64,14 @@ export function recommendationFeedReducer(state, action) {
       const recommendations = state.recommendations.filter(
         (_, index) => index !== dismissedIndex,
       );
-      if (recommendations.length === 0) {
-        return { recommendations, currentIndex: 0, exhausted: true };
-      }
-
+      const currentIndex =
+        dismissedIndex < state.currentIndex
+          ? state.currentIndex - 1
+          : state.currentIndex;
       return {
         recommendations,
-        currentIndex: Math.min(
-          dismissedIndex < state.currentIndex
-            ? state.currentIndex - 1
-            : state.currentIndex,
-          recommendations.length - 1,
-        ),
-        exhausted: false,
+        currentIndex,
+        exhausted: currentIndex === recommendations.length,
       };
     }
     default:

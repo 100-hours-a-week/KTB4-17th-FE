@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { apiErrorMessage } from "../../shared/api/errorMessages.js";
+import {
+  API_ERROR_MESSAGES,
+  apiErrorMessage,
+  createApiError,
+} from "../../shared/api/errorMessages.js";
+import {
+  activeBatch,
+  prepareReadyBatch,
+  recommendationItems,
+  transitionBatch,
+} from "./api.js";
 import { watchIdleSwipeGuide } from "./idleSwipeGuide.js";
 import { mapRecommendationItem } from "./mapRecommendationItem.js";
 import {
@@ -39,7 +49,7 @@ function swipeGuideHarness(t, visibilityState = "visible") {
   };
 }
 
-test("swipe guide waits for 1.6 seconds of inactivity and disappears after 2.8 seconds without repeating", (t) => {
+test("스와이프 안내는 1.6초 뒤 한 번 나타나 2.8초 뒤 사라진다", (t) => {
   const guide = swipeGuideHarness(t);
   guide.tick(1599);
   assert.deepEqual(guide.updates, [false]);
@@ -58,7 +68,7 @@ test("swipe guide waits for 1.6 seconds of inactivity and disappears after 2.8 s
   assert.equal(guide.updates.filter(Boolean).length, 1);
 });
 
-test("a held touch prevents the guide, and touching the visible guide dismisses it immediately", (t) => {
+test("터치 중에는 안내를 표시하지 않고 표시된 안내를 터치하면 즉시 숨긴다", (t) => {
   const guide = swipeGuideHarness(t);
   guide.event("pointerdown");
   guide.tick(5000);
@@ -73,7 +83,7 @@ test("a held touch prevents the guide, and touching the visible guide dismisses 
   assert.equal(guide.updates.filter(Boolean).length, 1);
 });
 
-test("the guide remains hidden in background tabs and starts a fresh idle interval when returning", (t) => {
+test("백그라운드에서는 안내를 숨기고 돌아오면 대기 시간을 다시 센다", (t) => {
   const guide = swipeGuideHarness(t, "hidden");
   guide.tick(5000);
   assert.equal(guide.updates.includes(true), false);
@@ -88,7 +98,7 @@ test("the guide remains hidden in background tabs and starts a fresh idle interv
   assert.equal(guide.updates.at(-1), false);
 });
 
-test("navigating before the hint appears suppresses it, and cleanup removes pending timers and listeners", (t) => {
+test("먼저 이동하면 안내를 표시하지 않고 정리할 때 타이머와 리스너를 해제한다", (t) => {
   const guide = swipeGuideHarness(t);
   guide.consumed.current = true;
   guide.tick(1600);
@@ -102,7 +112,7 @@ test("navigating before the hint appears suppresses it, and cleanup removes pend
   assert.equal(guide.updates.length, count);
 });
 
-test("dismissing a requested user keeps another current card in place", () => {
+test("지정한 회원을 제거해도 보고 있던 다른 카드를 유지한다", () => {
   const result = recommendationFeedReducer(
     {
       recommendations: [
@@ -122,7 +132,7 @@ test("dismissing a requested user keeps another current card in place", () => {
   assert.equal(result.recommendations[result.currentIndex].id, 12);
 });
 
-test("a repeated dismissal of an absent user cannot remove the next card", () => {
+test("이미 제거된 회원을 다시 제거해도 다음 카드를 유지한다", () => {
   const state = {
     recommendations: [recommendation(12)],
     currentIndex: 0,
@@ -134,13 +144,13 @@ test("a repeated dismissal of an absent user cannot remove the next card", () =>
   );
 });
 
-test("wheel down advances and wheel up returns to the previous card", () => {
+test("휠을 아래로 돌리면 다음 카드로 가고 위로 돌리면 이전 카드로 간다", () => {
   assert.equal(wheelNavigationIntent(120), "next");
   assert.equal(wheelNavigationIntent(-120), "previous");
   assert.equal(wheelNavigationIntent(0), null);
 });
 
-test("dismissing the last recommendation shows the previous card", () => {
+test("마지막 추천을 제거하면 목록 끝에 머무른다", () => {
   const state = {
     recommendations: [
       recommendation("A"),
@@ -157,12 +167,12 @@ test("dismissing the last recommendation shows the previous card", () => {
     result.recommendations.map(({ id }) => id),
     ["A", "B"],
   );
-  assert.equal(result.currentIndex, 1);
-  assert.equal(result.recommendations[result.currentIndex].id, "B");
-  assert.equal(result.exhausted, false);
+  assert.equal(result.currentIndex, 2);
+  assert.equal(result.recommendations[result.currentIndex], undefined);
+  assert.equal(result.exhausted, true);
 });
 
-test("dismissing a middle recommendation shows the next card", () => {
+test("중간 추천을 제거하면 다음 카드가 표시된다", () => {
   const state = {
     recommendations: [
       recommendation("A"),
@@ -184,7 +194,7 @@ test("dismissing a middle recommendation shows the next card", () => {
   assert.equal(result.exhausted, false);
 });
 
-test("dismissing the only recommendation marks the feed as exhausted", () => {
+test("유일한 추천을 제거하면 목록을 소진 상태로 표시한다", () => {
   const state = {
     recommendations: [recommendation("A")],
     currentIndex: 0,
@@ -198,7 +208,7 @@ test("dismissing the only recommendation marks the feed as exhausted", () => {
   assert.equal(result.exhausted, true);
 });
 
-test("replacing recommendations resets the exhausted state and index", () => {
+test("추천 목록을 교체하면 소진 상태와 카드 위치를 초기화한다", () => {
   const result = recommendationFeedReducer(
     { ...initialRecommendationFeedState, exhausted: true },
     { type: "replace", items: [recommendation("A")] },
@@ -209,7 +219,7 @@ test("replacing recommendations resets the exhausted state and index", () => {
   assert.equal(result.recommendations[0].id, "A");
 });
 
-test("revalidating recommendations keeps the current user", () => {
+test("추천을 재조회해도 보고 있던 회원을 유지한다", () => {
   const result = recommendationFeedReducer(
     {
       recommendations: [
@@ -230,7 +240,7 @@ test("revalidating recommendations keeps the current user", () => {
   assert.equal(result.recommendations[result.currentIndex].id, "C");
 });
 
-test("revalidating without the current user uses the closest valid index", () => {
+test("재조회 결과에 현재 회원이 없으면 가장 가까운 카드 위치를 사용한다", () => {
   const result = recommendationFeedReducer(
     {
       recommendations: [
@@ -251,7 +261,7 @@ test("revalidating without the current user uses the closest valid index", () =>
   assert.equal(result.recommendations[result.currentIndex].id, "B");
 });
 
-test("recommendation images retain their expiry metadata", () => {
+test("추천 이미지의 만료 정보를 유지한다", () => {
   const receivedAt = Date.parse("2026-10-05T12:00:00Z");
   const recommendation = mapRecommendationItem(
     {
@@ -282,7 +292,7 @@ test("recommendation images retain their expiry metadata", () => {
   assert.deepEqual(recommendation.photos, ["https://example.com/701"]);
 });
 
-test("recommendation cards use ordinary candidate data without guessing a source", () => {
+test("추천 카드는 출처를 추정하지 않고 후보 정보를 사용한다", () => {
   const item = mapRecommendationItem({
     source: "AI_SIMULATION_REQUEST",
     requestorUserId: 99,
@@ -299,7 +309,7 @@ test("recommendation cards use ordinary candidate data without guessing a source
   assert.equal(Object.hasOwn(item, "requestorUserId"), false);
 });
 
-test("image refresh is scheduled thirty seconds before expiry", () => {
+test("이미지 만료 30초 전에 갱신을 예약한다", () => {
   const receivedAt = Date.parse("2026-10-05T12:00:00Z");
   const refreshAt = nextRecommendationImageRefreshAt([
     {
@@ -316,7 +326,7 @@ test("image refresh is scheduled thirty seconds before expiry", () => {
   assert.equal(refreshAt, Date.parse("2026-10-05T12:04:30Z"));
 });
 
-test("invalid expiry metadata uses the four minute fallback", () => {
+test("만료 정보가 유효하지 않으면 4분 뒤 갱신한다", () => {
   const receivedAt = Date.parse("2026-10-05T12:00:00Z");
   const refreshAt = nextRecommendationImageRefreshAt([
     {
@@ -333,7 +343,7 @@ test("invalid expiry metadata uses the four minute fallback", () => {
   assert.equal(refreshAt, receivedAt + IMAGE_REFRESH_FALLBACK_MS);
 });
 
-test("home routes are identified consistently", () => {
+test("홈에 해당하는 경로를 일관되게 판별한다", () => {
   assert.equal(isHomePath("/"), true);
   assert.equal(isHomePath("/home"), true);
   assert.equal(isHomePath("/likes"), false);
@@ -344,13 +354,14 @@ const hookSource = readFileSync(
   new URL("./useRecommendationFeed.js", import.meta.url),
   "utf8",
 )
-  .replace(/^import[\s\S]*?;\n/gm, "")
+  .replace(/^import[\s\S]*?;\r?\n/gm, "")
   .replace(
     "export function useRecommendationFeed",
     "function useRecommendationFeed",
   );
 const createFeedHook = new Function(
   "hooks",
+  "API_ERROR_MESSAGES",
   "apiErrorMessage",
   "recommendationApi",
   "mapRecommendationItem",
@@ -358,15 +369,21 @@ const createFeedHook = new Function(
   "recommendationFeedReducer",
   "IMAGE_REFRESH_FALLBACK_MS",
   "nextRecommendationImageRefreshAt",
-  `const { useCallback, useEffect, useReducer, useRef, useState } = hooks;
+  "window",
+  "document",
+  `const { useCallback, useEffect, useRef, useState } = hooks;
   ${hookSource}
   return useRecommendationFeed;`,
 );
 
-function feedHarness(api) {
+function feedHarness(api, { runEffects = false } = {}) {
   const slots = [];
   let cursor = 0;
-  // This test harness intentionally provides hook implementations outside React.
+  let pendingEffects = [];
+  const sameDependencies = (previous, next) =>
+    previous?.length === next?.length &&
+    next.every((value, index) => Object.is(previous[index], value));
+
   const stateSlot = (initial) => {
     const index = cursor++;
     if (!(index in slots))
@@ -379,20 +396,34 @@ function feedHarness(api) {
       },
     ];
   };
+  const eventTarget = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
   const invokeFeed = createFeedHook(
     {
-      useCallback: (callback) => callback,
-      useEffect: () => {},
-      useReducer: (reducer, initial) => {
-        const [state, setState] = stateSlot(initial);
-        return [
-          state,
-          (action) => setState((previous) => reducer(previous, action)),
-        ];
+      useCallback(callback, dependencies) {
+        const index = cursor++;
+        if (!sameDependencies(slots[index]?.dependencies, dependencies))
+          slots[index] = { callback, dependencies };
+        return slots[index].callback;
+      },
+      useEffect(callback, dependencies) {
+        const index = cursor++;
+        if (
+          !runEffects ||
+          sameDependencies(slots[index]?.dependencies, dependencies)
+        )
+          return;
+        pendingEffects.push(() => {
+          slots[index]?.cleanup?.();
+          slots[index] = { dependencies, cleanup: callback() };
+        });
       },
       useRef: (initial) => stateSlot(() => ({ current: initial }))[0],
       useState: stateSlot,
     },
+    API_ERROR_MESSAGES,
     apiErrorMessage,
     api,
     mapRecommendationItem,
@@ -400,18 +431,38 @@ function feedHarness(api) {
     recommendationFeedReducer,
     IMAGE_REFRESH_FALLBACK_MS,
     nextRecommendationImageRefreshAt,
+    { ...eventTarget, setTimeout, clearTimeout },
+    eventTarget,
   );
   return {
-    render() {
+    render(isHome = true) {
       cursor = 0;
-      return invokeFeed({ enabled: true, isHome: true });
+      pendingEffects = [];
+      const view = invokeFeed({ enabled: true, isHome });
+      for (const effect of pendingEffects) effect();
+      return view;
+    },
+    async settle(isHome = true) {
+      for (let turn = 0; turn < 4; turn += 1) {
+        this.render(isHome);
+        await new Promise(setImmediate);
+      }
+      return this.render(isHome);
+    },
+    advance() {
+      const { advance, batchId, recommendations, currentIndex } = this.render();
+      advance(batchId, recommendations[currentIndex]?.id);
     },
   };
 }
 
-const feedPage = (ids, hasNext = false) => ({
+const feedPage = (ids, next = null, remainingCount = next ? 80 : 0) => ({
   items: ids.map((userId) => ({ candidate: { userId } })),
-  pageInfo: { hasNext, nextCursor: hasNext ? "next-page" : null },
+  pageInfo: {
+    hasNext: Boolean(next),
+    nextCursor: next === true ? "next-page" : next,
+    remainingCount,
+  },
 });
 
 function deferred() {
@@ -424,7 +475,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-test("a pass keeps the current card until the server succeeds, then shows the next user", async () => {
+test("패스 성공까지 현재 카드를 유지하고 성공하면 다음 회원을 표시한다", async () => {
   const pending = deferred();
   const requests = [];
   const harness = feedHarness({
@@ -452,9 +503,9 @@ test("a pass keeps the current card until the server succeeds, then shows the ne
   assert.equal(feed.recommendations[feed.currentIndex].id, 12);
 });
 
-test("failed passes keep the card and can be retried", async () => {
+test("패스가 실패하면 카드를 유지하고 다시 시도할 수 있다", async () => {
   let requests = 0;
-  const failure = Object.assign(new Error("unavailable"), { status: 500 });
+  const failure = createApiError({ status: 500 });
   const harness = feedHarness({
     activeBatch: async () => ({ batchId: 1 }),
     recommendationItems: async () => feedPage([11, 12]),
@@ -478,7 +529,7 @@ test("failed passes keep the card and can be retried", async () => {
   assert.equal(requests, 2);
 });
 
-test("a pass response removes its requested user after card navigation", async () => {
+test("다른 카드로 이동한 뒤에도 패스 요청 대상만 제거한다", async () => {
   const pending = deferred();
   const harness = feedHarness({
     activeBatch: async () => ({ batchId: 1 }),
@@ -487,7 +538,7 @@ test("a pass response removes its requested user after card navigation", async (
   });
   await harness.render().load();
   const passing = harness.render().pass(11);
-  harness.render().advance();
+  harness.advance();
   pending.resolve({ targetUserId: 11, permanent: true });
   await passing;
   const feed = harness.render();
@@ -498,7 +549,7 @@ test("a pass response removes its requested user after card navigation", async (
   assert.equal(feed.recommendations[feed.currentIndex].id, 12);
 });
 
-test("a stale revalidation cannot bring back a successfully passed user", async () => {
+test("늦은 재조회 응답으로 패스한 회원이 다시 표시되지 않는다", async () => {
   let reads = 0;
   const pending = deferred();
   const harness = feedHarness({
@@ -522,7 +573,7 @@ test("a stale revalidation cannot bring back a successfully passed user", async 
   );
 });
 
-test("a page requested before passing cannot append that user again", async () => {
+test("패스 전에 요청한 페이지가 패스한 회원을 다시 추가하지 않는다", async () => {
   const pending = deferred();
   const harness = feedHarness({
     activeBatch: async () => ({ batchId: 1 }),
@@ -544,43 +595,17 @@ test("a page requested before passing cannot append that user again", async () =
   );
 });
 
-test("passing the final candidate does not create a new recommendation batch", async () => {
-  let created = 0;
-  const harness = feedHarness({
-    activeBatch: async () => ({ batchId: 1 }),
-    recommendationItems: async () => feedPage([11]),
-    createRecommendationBatch: async () => {
-      created++;
-    },
-    saveRecommendationPass: async () => ({
-      targetUserId: 11,
-      permanent: true,
-    }),
-  });
-  await harness.render().load();
-  await harness.render().pass(11);
-  const feed = harness.render();
-  assert.deepEqual(feed.recommendations, []);
-  assert.equal(feed.exhausted, true);
-  assert.equal(feed.hasNext, false);
-  assert.equal(created, 0);
-});
-
-test("saving preferences clears the old feed while reading the new batch and resets the card index", async () => {
+test("선호 조건 저장 후 기존 추천을 비우고 새 배치의 첫 카드에서 시작한다", async () => {
   let batchId = 1;
-  let created = 0;
   const pending = deferred();
   const api = {
     activeBatch: async () => ({ batchId }),
-    createRecommendationBatch: async () => {
-      created++;
-    },
     recommendationItems: async (id) =>
       id === 1 ? feedPage([11, 12]) : pending.promise,
   };
   const harness = feedHarness(api);
   await harness.render().load();
-  harness.render().advance();
+  harness.advance();
   assert.equal(harness.render().currentIndex, 1);
   batchId = 2;
 
@@ -598,18 +623,13 @@ test("saving preferences clears the old feed while reading the new batch and res
   );
   assert.equal(feed.currentIndex, 0);
   assert.equal(feed.status, "ready");
-  assert.equal(created, 0);
 });
 
-test("saving preferences with no candidates empties the feed without creating another batch", async () => {
+test("선호 조건 저장 후 후보가 없으면 추천을 비우고 별도 생성을 요청하지 않는다", async () => {
   let batchId = 1;
-  let created = 0;
   let itemRequests = 0;
   const harness = feedHarness({
     activeBatch: async () => ({ batchId }),
-    createRecommendationBatch: async () => {
-      created++;
-    },
     recommendationItems: async () => {
       itemRequests++;
       return feedPage([11], true);
@@ -624,11 +644,10 @@ test("saving preferences with no candidates empties the feed without creating an
   assert.equal(feed.currentIndex, 0);
   assert.equal(feed.hasNext, false);
   assert.equal(feed.status, "ready");
-  assert.equal(created, 0);
   assert.equal(itemRequests, 1);
 });
 
-test("returning home with no active batch also clears the old feed", async () => {
+test("홈 복귀 시 ACTIVE가 없으면 기존 추천을 비운다", async () => {
   let batchId = 1;
   const harness = feedHarness({
     activeBatch: async () => ({ batchId }),
@@ -642,7 +661,7 @@ test("returning home with no active batch also clears the old feed", async () =>
   assert.equal(harness.render().hasNext, false);
 });
 
-test("a revalidation started before saving cannot overwrite the new feed", async () => {
+test("선호 조건 저장 전에 시작한 재조회가 새 추천을 덮어쓰지 않는다", async () => {
   let batchId = 1;
   let itemRequests = 0;
   const pending = deferred();
@@ -669,7 +688,7 @@ test("a revalidation started before saving cannot overwrite the new feed", async
   );
 });
 
-test("an old pagination response neither appends old users nor unlocks new pagination", async () => {
+test("이전 배치의 페이지 응답이 새 카드 목록이나 요청 상태를 바꾸지 않는다", async () => {
   let batchId = 1;
   const oldPage = deferred();
   const newPage = deferred();
@@ -702,10 +721,10 @@ test("an old pagination response neither appends old users nor unlocks new pagin
   );
 });
 
-test("a failed feed reload keeps saved preferences separate and shows a retryable feed error", async () => {
+test("선호 조건 저장 후 추천 조회가 실패하면 추천 재시도 오류를 표시한다", async () => {
   const harness = feedHarness({
     activeBatch: async () => {
-      throw new Error("offline");
+      throw createApiError({ status: 503 });
     },
   });
   await harness.render().reloadAfterPreferences();
@@ -714,168 +733,398 @@ test("a failed feed reload keeps saved preferences separate and shows a retryabl
   assert.deepEqual(harness.render().recommendations, []);
 });
 
-test("initial loading still creates a batch when one does not exist", async () => {
-  let created = 0;
+test("ACTIVE에 후보가 없으면 한 번 요청하고 아이템을 조회하지 않는다", async () => {
+  let activeRequests = 0;
   const harness = feedHarness({
-    activeBatch: async () => ({ batchId: null }),
-    createRecommendationBatch: async () => {
-      created++;
+    activeBatch: async () => {
+      activeRequests += 1;
+      return null;
+    },
+    recommendationItems: () => assert.fail("No ACTIVE to read"),
+  });
+  assert.equal(await harness.render().load(), true);
+  assert.equal(activeRequests, 1);
+  assert.equal(harness.render().batchId, null);
+  assert.deepEqual(harness.render().recommendations, []);
+});
+
+test("서버 잔여 수가 기준에 도달하면 READY를 준비하면서 페이지 조회를 이어간다", async () => {
+  const pendingReady = deferred();
+  const reads = [];
+  let readyRequests = 0;
+  const harness = feedHarness(
+    {
+      activeBatch: async () => ({ batchId: 1 }),
+      prepareReadyBatch: () => {
+        readyRequests += 1;
+        return pendingReady.promise;
+      },
+      recommendationItems: async (id, cursor) => {
+        reads.push([id, cursor]);
+        if (cursor == null) return feedPage([11, 12, 13], 20, 61);
+        if (cursor === 20) return feedPage([14, 15, 16], 40, 60);
+        return feedPage([17]);
+      },
+    },
+    { runEffects: true },
+  );
+
+  await harness.settle();
+  assert.equal(readyRequests, 0);
+  harness.advance();
+  await harness.settle();
+  assert.equal(readyRequests, 1);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [1, 20],
+  ]);
+  for (let step = 0; step < 3; step += 1) harness.advance();
+  await harness.settle();
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [1, 20],
+    [1, 40],
+  ]);
+  pendingReady.resolve({ batchId: 2 });
+  await harness.settle();
+  assert.equal(readyRequests, 1);
+  assert.deepEqual(reads.at(-1), [1, 40]);
+});
+
+test("마지막 스와이프는 READY를 기다리지 않고 전환하며 다시 추천된 회원도 표시한다", async () => {
+  const pendingReady = deferred();
+  const pendingTransition = deferred();
+  const transitions = [];
+  const reads = [];
+  const harness = feedHarness(
+    {
+      activeBatch: async () => ({ batchId: 1 }),
+      prepareReadyBatch: () => pendingReady.promise,
+      transitionBatch: (id) => {
+        transitions.push(id);
+        return pendingTransition.promise;
+      },
+      recommendationItems: async (id, cursor) => {
+        reads.push([id, cursor]);
+        return id === 1 ? feedPage([11, 12]) : feedPage([11], 20, 80);
+      },
+    },
+    { runEffects: true },
+  );
+  await harness.settle();
+  harness.advance();
+  harness.advance();
+  const transitioning = await harness.settle();
+  assert.equal(transitioning.transitioning, true);
+  assert.deepEqual(transitions, [1]);
+  const duplicate = harness.render().requestNextBatch();
+  pendingTransition.resolve({ batchId: 8 });
+  await duplicate;
+  pendingReady.resolve({ batchId: 2 });
+
+  // A different tab may have chosen an ACTIVE other than the previous READY.
+  const feed = harness.render(false);
+  assert.equal(feed.batchId, 8);
+  assert.equal(feed.currentIndex, 0);
+  assert.deepEqual(
+    feed.recommendations.map(({ id }) => id),
+    [11],
+  );
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [8, undefined],
+  ]);
+  assert.deepEqual(transitions, [1]);
+});
+
+for (const [action, label] of [
+  ["pass", "패스"],
+  ["like", "좋아요"],
+]) {
+  test(`마지막 카드에서 ${label}가 성공하면 다음 배치로 전환한다`, async () => {
+    const transitions = [];
+    const harness = feedHarness(
+      {
+        activeBatch: async () => ({ batchId: 1 }),
+        prepareReadyBatch: async () => null,
+        transitionBatch: async (id) => {
+          transitions.push(id);
+          return { batchId: 2 };
+        },
+        recommendationItems: async (id) =>
+          id === 1 ? feedPage([11, 12]) : feedPage([21]),
+        saveRecommendationPass: async () => ({ permanent: true }),
+      },
+      { runEffects: true },
+    );
+
+    await harness.settle();
+    harness.advance();
+    const feed = harness.render();
+    if (action === "pass") await feed.pass(12);
+    else feed.dismiss(12, feed.batchId);
+    const nextFeed = await harness.settle();
+    assert.deepEqual(transitions, [1]);
+    assert.deepEqual(
+      nextFeed.recommendations.map(({ id }) => id),
+      [21],
+    );
+  });
+}
+
+test("소진 후 전환이 204이면 빈 화면을 유지하고 사용자가 다시 시도할 때 전환을 요청한다", async () => {
+  const transitions = [];
+  const reads = [];
+  const harness = feedHarness(
+    {
+      activeBatch: async () => ({ batchId: 1 }),
+      prepareReadyBatch: async () => null,
+      transitionBatch: async (id) => {
+        transitions.push(id);
+        return null;
+      },
+      recommendationItems: async (id) => {
+        reads.push(id);
+        return feedPage([11]);
+      },
+    },
+    { runEffects: true },
+  );
+  await harness.settle();
+  harness.advance();
+  const exhausted = await harness.settle();
+  assert.deepEqual(transitions, [1]);
+  assert.equal(exhausted.batchId, 1);
+  assert.equal(exhausted.recommendations[exhausted.currentIndex], undefined);
+
+  await harness.settle(false);
+  const returned = await harness.settle();
+  assert.equal(returned.recommendations[returned.currentIndex], undefined);
+  assert.deepEqual(reads, [1]);
+  assert.deepEqual(transitions, [1]);
+
+  assert.equal(await returned.requestNextBatch(), "unavailable");
+  assert.deepEqual(transitions, [1, 1]);
+});
+
+test("첫 카드에서 수동 전환이 가능하고 204이면 현재 페이지를 유지한다", async () => {
+  const transitions = [];
+  const harness = feedHarness({
+    activeBatch: async () => ({ batchId: 1 }),
+    transitionBatch: async (id) => {
+      transitions.push(id);
+      return null;
+    },
+    recommendationItems: async () => feedPage([11, 12, 13], 20),
+  });
+  await harness.render().load();
+  harness.advance();
+  await harness.render().requestNextBatch();
+  assert.deepEqual(transitions, []);
+  harness.render().retreat(1, 12);
+  assert.equal(await harness.render().requestNextBatch(), "unavailable");
+  const feed = harness.render();
+  assert.equal(feed.recommendations[feed.currentIndex].id, 11);
+  assert.equal(feed.hasNext, true);
+  assert.deepEqual(transitions, [1]);
+});
+
+test("빈 페이지의 다음 커서를 따르고 조회 실패 시 전환 없이 같은 페이지를 재시도한다", async () => {
+  let readsAt40 = 0;
+  const reads = [];
+  const harness = feedHarness(
+    {
+      activeBatch: async () => ({ batchId: 1 }),
+      prepareReadyBatch: async () => null,
+      transitionBatch: () => assert.fail("Unread pages must be kept"),
+      recommendationItems: async (id, cursor) => {
+        reads.push([id, cursor]);
+        if (cursor == null) return feedPage([11], 20);
+        if (cursor === 20) return feedPage([], 40);
+        readsAt40 += 1;
+        if (readsAt40 === 1) throw createApiError({ status: 503 });
+        return feedPage([41]);
+      },
+    },
+    { runEffects: true },
+  );
+  const failed = await harness.settle();
+  assert.notEqual(failed.error, "");
+  assert.equal(failed.hasNext, true);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [1, 20],
+    [1, 40],
+  ]);
+  harness.advance();
+  await harness.render().retry();
+  const feed = await harness.settle();
+  assert.equal(feed.recommendations[feed.currentIndex].id, 41);
+  assert.deepEqual(reads.at(-1), [1, 40]);
+});
+
+test("전환 성공 후 첫 페이지 조회에 실패하면 그 조회만 다시 시도한다", async () => {
+  let activeRequests = 0;
+  const transitions = [];
+  const reads = [];
+  const harness = feedHarness({
+    activeBatch: async () => {
+      activeRequests += 1;
+      return { batchId: 1 };
+    },
+    transitionBatch: async (id) => {
+      transitions.push(id);
       return { batchId: 3 };
     },
-    recommendationItems: async () => feedPage([31]),
-  });
-  await harness.render().load();
-  assert.equal(created, 1);
-  assert.deepEqual(
-    harness.render().recommendations.map(({ id }) => id),
-    [31],
-  );
-});
-
-test("a regenerated batch reuses another eligible user when every candidate was already shown", async () => {
-  const harness = feedHarness({
-    activeBatch: async () => ({ batchId: 1 }),
-    createRecommendationBatch: async () => ({ batchId: 2 }),
-    recommendationItems: async () => feedPage([11, 12]),
-  });
-  await harness.render().load();
-  harness.render().advance();
-
-  assert.equal(await harness.render().prepareNextBatch(), true);
-  assert.equal(harness.render().nextBatchReady, true);
-  assert.equal(harness.render().activatePreparedBatch(), true);
-
-  const feed = harness.render();
-  assert.deepEqual(
-    feed.recommendations.map(({ id }) => id),
-    [11],
-  );
-  assert.equal(feed.recommendations[feed.currentIndex].id, 11);
-  assert.equal(feed.exhausted, false);
-});
-
-test("an empty regenerated batch cycles through previously loaded eligible users", async () => {
-  const harness = feedHarness({
-    activeBatch: async () => ({ batchId: 1 }),
-    createRecommendationBatch: async () => null,
-    recommendationItems: async () => feedPage([11, 12]),
-  });
-  await harness.render().load();
-  harness.render().advance();
-
-  assert.equal(await harness.render().prepareNextBatch(), true);
-  assert.equal(harness.render().activatePreparedBatch(), true);
-  assert.deepEqual(
-    harness.render().recommendations.map(({ id }) => id),
-    [11],
-  );
-
-  assert.equal(await harness.render().prepareNextBatch(), true);
-  assert.equal(harness.render().activatePreparedBatch(), true);
-  assert.deepEqual(
-    harness.render().recommendations.map(({ id }) => id),
-    [12],
-  );
-});
-
-test("an empty regenerated batch remains exhausted when no alternate eligible user exists", async () => {
-  const harness = feedHarness({
-    activeBatch: async () => ({ batchId: 1 }),
-    createRecommendationBatch: async () => null,
-    recommendationItems: async () => feedPage([11]),
-  });
-  await harness.render().load();
-
-  assert.equal(await harness.render().prepareNextBatch(), true);
-  assert.equal(harness.render().activatePreparedBatch(), true);
-
-  const feed = harness.render();
-  assert.deepEqual(feed.recommendations, []);
-  assert.equal(feed.exhausted, true);
-});
-
-test("a regenerated batch searches later pages for unseen candidates before cycling", async () => {
-  const requests = [];
-  const harness = feedHarness({
-    activeBatch: async () => ({ batchId: 1 }),
-    createRecommendationBatch: async () => ({ batchId: 2 }),
-    recommendationItems: async (batchId, cursor) => {
-      requests.push([batchId, cursor ?? null]);
-      if (batchId === 1) return feedPage([11]);
-      return cursor
-        ? feedPage([12])
-        : {
-            items: [{ candidate: { userId: 11 } }],
-            pageInfo: { hasNext: true, nextCursor: "next-page" },
-          };
+    recommendationItems: async (id, cursor) => {
+      reads.push([id, cursor]);
+      if (reads.length === 2) throw createApiError({ status: 503 });
+      return feedPage([id * 10]);
     },
   });
   await harness.render().load();
-
-  assert.equal(await harness.render().prepareNextBatch(), true);
-  harness.render().activatePreparedBatch();
-
-  const feed = harness.render();
-  assert.deepEqual(
-    feed.recommendations.map(({ id }) => id),
-    [12],
-  );
-  assert.deepEqual(requests, [
-    [1, null],
-    [2, null],
-    [2, "next-page"],
+  await harness.render().requestNextBatch();
+  assert.equal(harness.render().batchId, 3);
+  assert.notEqual(harness.render().error, "");
+  await harness.render().retry();
+  assert.equal(harness.render().recommendations[0].id, 30);
+  assert.equal(activeRequests, 1);
+  assert.deepEqual(transitions, [1]);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [3, undefined],
+    [3, undefined],
   ]);
 });
 
-test("a failed final pagination page still falls through to a regenerated batch", async () => {
-  const createdBatchIds = [];
-  const harness = feedHarness({
-    activeBatch: async () => ({ batchId: 1 }),
-    createRecommendationBatch: async () => {
-      createdBatchIds.push(2);
-      return { batchId: 2 };
-    },
-    recommendationItems: async (batchId, cursor) => {
-      if (batchId === 2) return feedPage([12]);
-      return cursor ? feedPage([], true) : feedPage([11], true);
-    },
+const unavailableBatch = () =>
+  createApiError({ status: 404 }, { errorCode: "RESOURCE_NOT_AVAILABLE" });
+
+for (const [failedRequest, label] of [
+  ["page", "페이지 조회"],
+  ["ready", "READY 준비"],
+  ["transition", "배치 전환"],
+]) {
+  test(`${label}에서 이전 배치의 404를 받으면 ACTIVE를 다시 확인한다`, async () => {
+    const reads = [];
+    let activeRequests = 0;
+    const harness = feedHarness(
+      {
+        activeBatch: async () => ({ batchId: ++activeRequests }),
+        prepareReadyBatch: async () => {
+          if (failedRequest === "ready") throw unavailableBatch();
+          return null;
+        },
+        transitionBatch: async () => {
+          if (failedRequest === "transition") throw unavailableBatch();
+          return null;
+        },
+        recommendationItems: async (id, cursor) => {
+          reads.push([id, cursor]);
+          if (id === 1 && failedRequest === "page" && cursor) {
+            throw unavailableBatch();
+          }
+          const next = id === 1 && failedRequest === "page" ? 20 : null;
+          const remainingCount = failedRequest === "ready" && id === 1 ? 0 : 80;
+          return feedPage([id * 10], next, remainingCount);
+        },
+      },
+      { runEffects: true },
+    );
+
+    await harness.settle();
+    if (failedRequest === "transition")
+      await harness.render().requestNextBatch();
+    const feed = await harness.settle();
+    assert.equal(feed.batchId, 2);
+    assert.deepEqual(reads.at(-1), [2, undefined]);
+    assert.deepEqual(
+      feed.recommendations.map(({ id }) => id),
+      [20],
+    );
   });
-  await harness.render().load();
-  assert.equal(await harness.render().loadMore(), false);
+}
 
-  assert.equal(await harness.render().prepareNextBatch(), true);
-  assert.equal(harness.render().activatePreparedBatch(), true);
-  const feed = harness.render();
+test("배치 요청의 메서드와 아이템 조회 커서가 백엔드 계약과 일치한다", async (t) => {
+  const requests = [];
+  const responses = [
+    Response.json({ data: { batchId: 30 } }),
+    new Response(null, { status: 204 }),
+    Response.json({ data: { batchId: 31 } }, { status: 201 }),
+    new Response(null, { status: 204 }),
+    new Response(null, { status: 204 }),
+    Response.json({ data: { batchId: 31 } }),
+    Response.json({ data: feedPage([11], 20) }),
+    Response.json({ data: feedPage([12]) }),
+  ];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    requests.push([options.method, path, options.body]);
+    return responses.shift();
+  });
 
-  assert.deepEqual(createdBatchIds, [2]);
-  assert.deepEqual(
-    feed.recommendations.map(({ id }) => id),
-    [12],
-  );
+  assert.deepEqual(await activeBatch(), { batchId: 30 });
+  assert.equal(await activeBatch(), null);
+  assert.deepEqual(await prepareReadyBatch(), { batchId: 31 });
+  assert.equal(await prepareReadyBatch(), null);
+  assert.equal(await transitionBatch(30), null);
+  assert.deepEqual(await transitionBatch(30), { batchId: 31 });
+  const first = await recommendationItems(31);
+  await recommendationItems(31, first.pageInfo.nextCursor);
+  const path = "/api/v1/recommendation-batches";
+  assert.deepEqual(requests, [
+    ["POST", `${path}/active`, undefined],
+    ["POST", `${path}/active`, undefined],
+    ["POST", `${path}/ready`, undefined],
+    ["POST", `${path}/ready`, undefined],
+    ["POST", `${path}/30/transition`, undefined],
+    ["POST", `${path}/30/transition`, undefined],
+    ["GET", `${path}/31/items`, undefined],
+    ["GET", `${path}/31/items?cursor=20`, undefined],
+  ]);
 });
 
-test("an old initial batch lookup cannot create a redundant batch after saving", async () => {
-  const pending = deferred();
-  let batchRequests = 0;
-  let created = 0;
+test("홈 재조회 시 같은 ACTIVE의 위치를 유지하고 새 ID에서는 첫 카드로 이동한다", async () => {
+  let batchId = 1;
   const harness = feedHarness({
-    activeBatch: async () => {
-      batchRequests++;
-      return batchRequests === 1 ? pending.promise : { batchId: 2 };
-    },
-    createRecommendationBatch: async () => {
-      created++;
-      return { batchId: 3 };
-    },
-    recommendationItems: async () => feedPage([21]),
+    activeBatch: async () => ({ batchId }),
+    recommendationItems: async () => feedPage([11, 12, 13]),
   });
-  const oldLoad = harness.render().load();
-  await harness.render().reloadAfterPreferences();
-  pending.resolve({ batchId: null });
-  await oldLoad;
-  assert.equal(created, 0);
-  assert.deepEqual(
-    harness.render().recommendations.map(({ id }) => id),
-    [21],
+  await harness.render().load();
+  harness.advance();
+  await harness.render().revalidate();
+  assert.equal(harness.render().currentIndex, 1);
+
+  batchId = 2;
+  await harness.render().revalidate();
+  const feed = harness.render();
+  assert.equal(feed.currentIndex, 0);
+  assert.equal(feed.batchId, 2);
+  feed.advance(1, 11);
+  assert.equal(harness.render().currentIndex, 0);
+});
+
+test("응답에 다음 커서가 없으면 공통 오류를 표시하고 같은 배치의 첫 페이지를 재시도한다", async () => {
+  const itemRequests = [];
+  const harness = feedHarness({
+    activeBatch: async () => ({ batchId: 1 }),
+    recommendationItems: async (batchId, cursor) => {
+      itemRequests.push([batchId, cursor]);
+      const page = feedPage([11]);
+      if (itemRequests.length === 1) page.pageInfo.hasNext = true;
+      return page;
+    },
+  });
+
+  await harness.render().load();
+  assert.equal(
+    harness.render().error,
+    API_ERROR_MESSAGES.INVALID_RECOMMENDATION_CURSOR,
   );
+  await harness.render().retry();
+  assert.equal(harness.render().error, "");
+  assert.deepEqual(itemRequests, [
+    [1, undefined],
+    [1, undefined],
+  ]);
+  assert.equal(harness.render().recommendations[0].id, 11);
 });

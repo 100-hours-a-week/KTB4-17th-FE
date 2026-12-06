@@ -101,6 +101,12 @@ export const API_ERROR_MESSAGES = Object.freeze({
   RECOMMENDATION_TARGET_NOT_AVAILABLE:
     "현재 이 프로필을 패스할 수 없어요. 추천 목록을 다시 불러와 주세요.",
   REQUESTER_NOT_ACTIVE: "가입을 완료한 뒤 추천을 받을 수 있어요.",
+  INVALID_RECOMMENDATION_CURSOR:
+    "추천 목록의 다음 조회 위치를 확인하지 못했어요. 다시 시도해 주세요.",
+  RECOMMENDATION_FEED_LOAD_FAILED:
+    "추천 목록을 불러오지 못했어요. 다시 시도해 주세요.",
+  RECOMMENDATION_BATCH_TRANSITION_FAILED:
+    "다음 추천 목록으로 이동하지 못했어요.",
   RESOURCE_NOT_AVAILABLE:
     "추천 정보를 더 이상 사용할 수 없어요. 추천 목록을 다시 불러와 주세요.",
   BLOCK_ACCESS_DENIED: "현재 상태에서는 회원을 차단할 수 없어요.",
