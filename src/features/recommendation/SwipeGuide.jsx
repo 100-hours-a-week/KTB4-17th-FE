@@ -25,7 +25,11 @@ export function SwipeGuide({ direction, canRetreat = false }) {
       </div>
       <span className="home-swipe-guide-label">
         <span>
-          {up ? "위로 스와이프" : canRetreat ? "아래로 스와이프" : "길게 당기기"}
+          {up
+            ? "위로 스와이프"
+            : canRetreat
+              ? "아래로 스와이프"
+              : "길게 당기기"}
         </span>
         <span className="home-swipe-guide-detail">
           {up ? "다음 프로필" : canRetreat ? "이전 프로필" : "다음 추천 목록"}

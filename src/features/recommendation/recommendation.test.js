@@ -774,10 +774,17 @@ test("서버 잔여 수가 기준에 도달하면 READY를 준비하면서 페�
   harness.advance();
   await harness.settle();
   assert.equal(readyRequests, 1);
-  assert.deepEqual(reads, [[1, undefined], [1, 20]]);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [1, 20],
+  ]);
   for (let step = 0; step < 3; step += 1) harness.advance();
   await harness.settle();
-  assert.deepEqual(reads, [[1, undefined], [1, 20], [1, 40]]);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [1, 20],
+    [1, 40],
+  ]);
   pendingReady.resolve({ batchId: 2 });
   await harness.settle();
   assert.equal(readyRequests, 1);
@@ -819,8 +826,14 @@ test("마지막 스와이프는 READY를 기다리지 않고 전환하며 다시
   const feed = harness.render(false);
   assert.equal(feed.batchId, 8);
   assert.equal(feed.currentIndex, 0);
-  assert.deepEqual(feed.recommendations.map(({ id }) => id), [11]);
-  assert.deepEqual(reads, [[1, undefined], [8, undefined]]);
+  assert.deepEqual(
+    feed.recommendations.map(({ id }) => id),
+    [11],
+  );
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [8, undefined],
+  ]);
   assert.deepEqual(transitions, [1]);
 });
 
@@ -852,7 +865,10 @@ for (const [action, label] of [
     else feed.dismiss(12, feed.batchId);
     const nextFeed = await harness.settle();
     assert.deepEqual(transitions, [1]);
-    assert.deepEqual(nextFeed.recommendations.map(({ id }) => id), [21]);
+    assert.deepEqual(
+      nextFeed.recommendations.map(({ id }) => id),
+      [21],
+    );
   });
 }
 
@@ -935,7 +951,11 @@ test("빈 페이지의 다음 커서를 따르고 조회 실패 시 전환 없�
   const failed = await harness.settle();
   assert.notEqual(failed.error, "");
   assert.equal(failed.hasNext, true);
-  assert.deepEqual(reads, [[1, undefined], [1, 20], [1, 40]]);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [1, 20],
+    [1, 40],
+  ]);
   harness.advance();
   await harness.render().retry();
   const feed = await harness.settle();
@@ -970,7 +990,11 @@ test("전환 성공 후 첫 페이지 조회에 실패하면 그 조회만 다�
   assert.equal(harness.render().recommendations[0].id, 30);
   assert.equal(activeRequests, 1);
   assert.deepEqual(transitions, [1]);
-  assert.deepEqual(reads, [[1, undefined], [3, undefined], [3, undefined]]);
+  assert.deepEqual(reads, [
+    [1, undefined],
+    [3, undefined],
+    [3, undefined],
+  ]);
 });
 
 const unavailableBatch = () =>
@@ -1014,7 +1038,10 @@ for (const [failedRequest, label] of [
     const feed = await harness.settle();
     assert.equal(feed.batchId, 2);
     assert.deepEqual(reads.at(-1), [2, undefined]);
-    assert.deepEqual(feed.recommendations.map(({ id }) => id), [20]);
+    assert.deepEqual(
+      feed.recommendations.map(({ id }) => id),
+      [20],
+    );
   });
 }
 
@@ -1095,6 +1122,9 @@ test("응답에 다음 커서가 없으면 공통 오류를 표시하고 같은 
   );
   await harness.render().retry();
   assert.equal(harness.render().error, "");
-  assert.deepEqual(itemRequests, [[1, undefined], [1, undefined]]);
+  assert.deepEqual(itemRequests, [
+    [1, undefined],
+    [1, undefined],
+  ]);
   assert.equal(harness.render().recommendations[0].id, 11);
 });

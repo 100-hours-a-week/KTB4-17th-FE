@@ -272,10 +272,7 @@ export function useRecommendationFeed({ enabled, isHome }) {
         if (isUnavailable(error)) return loadActive({ reset: true });
         setFailure({
           stage: "page",
-          message: apiErrorMessage(
-            error,
-            RECOMMENDATION_FEED_LOAD_FAILED,
-          ),
+          message: apiErrorMessage(error, RECOMMENDATION_FEED_LOAD_FAILED),
         });
         return false;
       })
