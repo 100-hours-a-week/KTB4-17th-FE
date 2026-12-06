@@ -151,20 +151,16 @@ function AppRouter() {
     enabled: data.session && data.onboarded && !sessionCheckError,
   });
   const {
+    batchId: recommendationBatchId,
     recommendations,
     currentIndex: recommendationIndex,
-    exhausted: recommendationExhausted,
     hasNext,
     status: recommendationStatus,
     error: recommendationError,
-    refreshing: recommendationRefreshing,
-    load: loadRecommendations,
+    transitioning: recommendationTransitioning,
+    retry: retryRecommendations,
     reloadAfterPreferences: reloadRecommendationsAfterPreferences,
-    loadMore: loadMoreRecommendations,
-    refresh: refreshRecommendations,
-    prepareNextBatch: prepareNextRecommendationBatch,
-    activatePreparedBatch: activatePreparedRecommendationBatch,
-    nextBatchReady,
+    requestNextBatch: requestNextRecommendationBatch,
     advance: advanceRecommendation,
     retreat: retreatRecommendation,
     dismiss: dismissRecommendation,
@@ -476,21 +472,17 @@ function AppRouter() {
         toast={toast}
         recommendations={recommendations}
         currentIndex={recommendationIndex}
-        recommendationExhausted={recommendationExhausted}
+        recommendationBatchId={recommendationBatchId}
         hasNext={hasNext}
         recommendationStatus={recommendationStatus}
         recommendationError={recommendationError}
-        recommendationRefreshing={recommendationRefreshing}
-        onRetryRecommendations={loadRecommendations}
-        onRefreshRecommendations={refreshRecommendations}
-        onPrepareNextBatch={prepareNextRecommendationBatch}
-        onActivatePreparedBatch={activatePreparedRecommendationBatch}
-        nextBatchReady={nextBatchReady}
+        recommendationTransitioning={recommendationTransitioning}
+        onRetryRecommendations={retryRecommendations}
+        onRequestNextBatch={requestNextRecommendationBatch}
         onAdvance={advanceRecommendation}
         onRetreat={retreatRecommendation}
         onDismiss={dismissRecommendation}
         onPass={passRecommendation}
-        onLoadMore={loadMoreRecommendations}
         onStartSimulation={startSimulation}
       />
     );

@@ -20,10 +20,10 @@ import { wheelNavigationIntent } from "./wheelNavigation.js";
 
 const NEXT_CARD_DISTANCE = 64;
 const PREVIOUS_CARD_DISTANCE = 64;
-const REFRESH_DISTANCE = 360;
+const BATCH_SWIPE_DISTANCE = 360;
 const WHEEL_NEXT_DISTANCE = 80;
 const WHEEL_PREVIOUS_DISTANCE = 80;
-const WHEEL_REFRESH_DISTANCE = 360;
+const WHEEL_BATCH_SWIPE_DISTANCE = 360;
 const CARD_TRANSITION_MS = 180;
 const QUESTION_TRANSITION_MS = 320;
 const WHEEL_GESTURE_END_MS = 220;
@@ -34,21 +34,17 @@ export function Home({
   toast,
   recommendations,
   currentIndex,
-  recommendationExhausted,
+  recommendationBatchId,
   hasNext,
   recommendationStatus,
   recommendationError,
-  recommendationRefreshing,
+  recommendationTransitioning,
   onRetryRecommendations,
-  onRefreshRecommendations,
-  onPrepareNextBatch,
-  onActivatePreparedBatch,
-  nextBatchReady,
+  onRequestNextBatch,
   onAdvance,
   onRetreat,
   onDismiss,
   onPass,
-  onLoadMore,
   onStartSimulation,
 }) {
   const [photoIndex, setPhotoIndex] = useState(0);
@@ -56,11 +52,8 @@ export function Home({
   const profilesSinceQuestion = useRef(1);
   const questionContinuing = useRef(false);
   const displayedQuestion = useRef(null);
-  const showQuestion = questionVisible;
   const [actionBusy, setActionBusy] = useState("");
-  const [isContinuing, setIsContinuing] = useState(false);
   const actionInFlight = useRef(false);
-  const nextNavigationInFlight = useRef(false);
   const [dragOffset, setDragOffset] = useState(0);
   const [isCardSettling, setIsCardSettling] = useState(false);
   const [transitionDuration, setTransitionDuration] =
@@ -82,6 +75,7 @@ export function Home({
   });
   const person = recommendations[currentIndex] || null;
   const personId = person?.id;
+  const showQuestion = questionVisible && Boolean(person);
   const previousPerson = recommendations[currentIndex - 1] || null;
   const nextPerson = recommendations[currentIndex + 1] || null;
   const previewPerson =
@@ -106,8 +100,7 @@ export function Home({
       !recommendationError &&
       !actionBusy &&
       !isCardSettling &&
-      !isContinuing &&
-      !recommendationRefreshing,
+      !recommendationTransitioning,
     consumed: swipeGuideConsumed,
   });
 
@@ -127,43 +120,25 @@ export function Home({
   );
 
   useEffect(() => {
-    if (personId == null) return;
+    if (personId == null || recommendationBatchId == null) return;
     setPhotoIndex(0);
-  }, [personId]);
+  }, [personId, recommendationBatchId]);
 
   useEffect(() => {
-    if (recommendationStatus !== "ready" || recommendationRefreshing) return;
-    if (personId == null) {
-      if (recommendations.length === 0 && hasNext) void onLoadMore();
-      return;
-    }
-    if (recommendations.length - currentIndex > 2) return;
+    if (recommendationBatchId != null) setQuestionVisible(false);
+  }, [recommendationBatchId]);
 
-    if (hasNext) void onLoadMore();
-    else void onPrepareNextBatch();
-  }, [
-    currentIndex,
-    hasNext,
-    onLoadMore,
-    onPrepareNextBatch,
-    personId,
-    recommendationRefreshing,
-    recommendationStatus,
-    recommendations.length,
-  ]);
-  async function refreshRecommendations() {
-    if (recommendationRefreshing) return;
-    toast("새로운 인연을 찾고 있어요.");
-    try {
-      const count = await onRefreshRecommendations();
-      toast(
-        count > 0
-          ? "새로운 인연을 찾았어요."
-          : "지금은 새로운 인연을 찾지 못했어요.",
-      );
-    } catch (error) {
-      toast(apiErrorMessage(error, "추천 목록을 새로고침하지 못했어요."));
-    }
+  async function requestNextRecommendations() {
+    if (
+      recommendationTransitioning ||
+      actionInFlight.current ||
+      (person && previousPerson)
+    )
+      return;
+    const result = await onRequestNextBatch();
+    if (result === "unavailable" && person)
+      toast("지금은 더 보여드릴 추천이 없어요.");
+    if (result?.message && person) toast(result.message);
   }
   function resetCardPosition() {
     setTransitionDuration(CARD_TRANSITION_MS);
@@ -198,15 +173,14 @@ export function Home({
     [],
   );
 
-  const advanceToNextRecommendation = useCallback(async () => {
+  const advanceToNextRecommendation = useCallback(() => {
     if (
       !person ||
-      nextNavigationInFlight.current ||
       cardTransitionTimer.current ||
       actionInFlight.current ||
       isCardSettling ||
       actionBusy ||
-      recommendationRefreshing
+      recommendationTransitioning
     )
       return;
 
@@ -229,80 +203,31 @@ export function Home({
       return;
     }
 
-    nextNavigationInFlight.current = true;
-    setIsContinuing(true);
-    let transitionScheduled = false;
-    const scheduleNextCard = (action) => {
-      transitionCard(
-        "next",
-        () => {
-          try {
-            setPhotoIndex(0);
-            profilesSinceQuestion.current += 1;
-            setQuestionVisible(false);
-            action();
-          } finally {
-            nextNavigationInFlight.current = false;
-            setIsContinuing(false);
-          }
-        },
-        questionVisible ? QUESTION_TRANSITION_MS : CARD_TRANSITION_MS,
-      );
-      transitionScheduled = true;
-    };
-
-    try {
-      if (currentIndex < recommendations.length - 1) {
-        scheduleNextCard(onAdvance);
-        return;
-      }
-      if (nextBatchReady) {
-        scheduleNextCard(onActivatePreparedBatch);
-        return;
-      }
-
-      setIsCardSettling(true);
-      setDragOffset(0);
-      await new Promise((resolve) =>
-        window.requestAnimationFrame(() => resolve()),
-      );
-      setIsCardSettling(false);
-      await new Promise((resolve) =>
-        window.requestAnimationFrame(() => resolve()),
-      );
-
-      if (hasNext && (await onLoadMore())) {
-        scheduleNextCard(onAdvance);
-        return;
-      }
-      if (await onPrepareNextBatch()) scheduleNextCard(onActivatePreparedBatch);
-    } finally {
-      if (!transitionScheduled) {
-        if (questionVisible) setQuestionVisible(false);
-        nextNavigationInFlight.current = false;
-        setIsContinuing(false);
-        setIsCardSettling(false);
-        setDragOffset(0);
-      }
-    }
+    transitionCard(
+      "next",
+      () => {
+        setPhotoIndex(0);
+        profilesSinceQuestion.current += 1;
+        setQuestionVisible(false);
+        onAdvance(recommendationBatchId, person.id);
+      },
+      questionVisible ? QUESTION_TRANSITION_MS : CARD_TRANSITION_MS,
+    );
   }, [
     actionBusy,
-    currentIndex,
-    hasNext,
     isCardSettling,
-    nextBatchReady,
-    onActivatePreparedBatch,
     onAdvance,
-    onLoadMore,
-    onPrepareNextBatch,
     person,
-    recommendationRefreshing,
-    recommendations.length,
     questionVisible,
+    recommendationBatchId,
+    recommendationTransitioning,
     sentenceCards.card,
     sentenceCards.skippedCardId,
     transitionCard,
   ]);
+  const retreatRecommendation = useCallback(() => {
+    onRetreat(recommendationBatchId, personId);
+  }, [onRetreat, personId, recommendationBatchId]);
   const continueAfterQuestion = useCallback(() => {
     if (questionContinuing.current) return;
     questionContinuing.current = true;
@@ -320,11 +245,11 @@ export function Home({
       return;
     }
     if (distance >= PREVIOUS_CARD_DISTANCE && previousPerson) {
-      transitionCard("previous", onRetreat);
+      transitionCard("previous", retreatRecommendation);
       return;
     }
     resetCardPosition();
-    if (distance >= REFRESH_DISTANCE) void refreshRecommendations();
+    if (distance >= BATCH_SWIPE_DISTANCE) void requestNextRecommendations();
   }
   function cyclePhoto(direction) {
     const count = Math.max(profilePhotoUrls(person).length, 1);
@@ -343,10 +268,8 @@ export function Home({
   function handlePointerDown(event) {
     if (
       isCardSettling ||
-      isContinuing ||
-      nextNavigationInFlight.current ||
       actionInFlight.current ||
-      recommendationRefreshing ||
+      recommendationTransitioning ||
       event.isPrimary === false ||
       (event.pointerType === "mouse" && event.button !== 0) ||
       event.target.closest?.("button")
@@ -368,15 +291,10 @@ export function Home({
 
     if (event.currentTarget.hasPointerCapture(event.pointerId))
       event.currentTarget.releasePointerCapture(event.pointerId);
-    if (actionBusy || isContinuing) return;
+    if (actionBusy || recommendationTransitioning || !person) return;
 
     const x = event.clientX - start.x;
     const y = event.clientY - start.y;
-    if (!person) {
-      if (Math.abs(y) > Math.abs(x) && y >= REFRESH_DISTANCE)
-        void refreshRecommendations();
-      return;
-    }
     if (Math.abs(x) <= 8 && Math.abs(y) <= 8) {
       const bounds = event.currentTarget.getBoundingClientRect();
       const direction = event.clientX < bounds.left + bounds.width / 2 ? -1 : 1;
@@ -414,8 +332,8 @@ export function Home({
     if (
       actionInFlight.current ||
       actionBusy ||
-      isContinuing ||
-      recommendationRefreshing ||
+      isCardSettling ||
+      recommendationTransitioning ||
       Math.abs(event.deltaY) <= Math.abs(event.deltaX)
     )
       return;
@@ -465,21 +383,24 @@ export function Home({
     ) {
       gesture.locked = true;
       gesture.delta = 0;
-      transitionCard("previous", onRetreat);
+      transitionCard("previous", retreatRecommendation);
       finishWheelGestureAfterIdle();
       return;
     }
 
-    if (direction === "previous" && (!person || currentIndex === 0)) {
+    if (direction === "previous" && person && currentIndex === 0) {
       gesture.resetTimer = window.setTimeout(() => {
         const distance = gesture.delta;
         gesture.delta = 0;
         gesture.direction = null;
         if (gesture.locked) return;
-        if (distance >= WHEEL_REFRESH_DISTANCE) {
+        if (
+          distance >= WHEEL_BATCH_SWIPE_DISTANCE &&
+          !cardTransitionTimer.current
+        ) {
           gesture.locked = true;
           finishWheelGestureAfterIdle();
-          void refreshRecommendations();
+          void requestNextRecommendations();
         } else {
           return;
         }
@@ -503,8 +424,7 @@ export function Home({
       !person ||
       actionInFlight.current ||
       isCardSettling ||
-      isContinuing ||
-      recommendationRefreshing
+      recommendationTransitioning
     )
       return;
     actionInFlight.current = true;
@@ -524,13 +444,19 @@ export function Home({
     }
   }
   async function like() {
-    if (!person || actionInFlight.current || isContinuing) return;
+    if (
+      !person ||
+      actionInFlight.current ||
+      isCardSettling ||
+      recommendationTransitioning
+    )
+      return;
     actionInFlight.current = true;
     setActionBusy("like");
     try {
       await matchingApi.sendLike(person.id);
       toast(`${person.nickname}님에게 좋아요를 보냈어요`);
-      onDismiss(person.id);
+      onDismiss(person.id, recommendationBatchId);
     } catch (error) {
       toast(apiErrorMessage(error, "좋아요를 보내지 못했어요."));
     } finally {
@@ -539,11 +465,18 @@ export function Home({
     }
   }
   function startPractice() {
-    if (!person || actionBusy || isContinuing) return;
+    if (!person || actionBusy || isCardSettling || recommendationTransitioning)
+      return;
     navigate(`/ai/practice/${person.id}`);
   }
   async function startSimulation() {
-    if (!person || actionInFlight.current || isContinuing) return;
+    if (
+      !person ||
+      actionInFlight.current ||
+      isCardSettling ||
+      recommendationTransitioning
+    )
+      return;
     actionInFlight.current = true;
     setActionBusy("simulation");
     try {
@@ -587,15 +520,14 @@ export function Home({
         actionBusy ||
         actionInFlight.current ||
         isCardSettling ||
-        isContinuing ||
-        recommendationRefreshing
+        recommendationTransitioning
       )
         return;
 
       if (event.key === "ArrowUp") {
         void advanceToNextRecommendation();
       } else if (event.key === "ArrowDown") {
-        if (previousPerson) transitionCard("previous", onRetreat);
+        if (previousPerson) transitionCard("previous", retreatRecommendation);
       } else {
         const photos = profilePhotoUrls(person);
         if (photos.length > 1)
@@ -609,11 +541,10 @@ export function Home({
     actionBusy,
     advanceToNextRecommendation,
     isCardSettling,
-    isContinuing,
-    onRetreat,
     person,
     previousPerson,
-    recommendationRefreshing,
+    recommendationTransitioning,
+    retreatRecommendation,
     selectAdjacentPhoto,
     showQuestion,
     transitionCard,
@@ -653,7 +584,9 @@ export function Home({
       </BrandHeader>
       <main id="main-content" tabIndex={-1} className="main-scroll home-main">
         {(!person || showQuestion) && <h1 className="sr-only">오늘의 추천</h1>}
-        {recommendationStatus === "loading" ? (
+        {recommendationStatus === "loading" ||
+        recommendationTransitioning ||
+        (!person && hasNext && !recommendationError) ? (
           <EmptyState
             icon={
               <img
@@ -663,7 +596,11 @@ export function Home({
                 alt=""
               />
             }
-            title="추천을 불러오고 있어요…"
+            title={
+              recommendationTransitioning
+                ? "다음 추천을 불러오는 중…"
+                : "추천을 불러오고 있어요…"
+            }
             description="잠시만 기다려 주세요…"
             role="status"
             action={
@@ -672,7 +609,7 @@ export function Home({
               </span>
             }
           />
-        ) : recommendationError ? (
+        ) : recommendationError && !person ? (
           <EmptyState
             icon="!"
             title="추천을 불러오지 못했어요"
@@ -708,7 +645,7 @@ export function Home({
                   ...sentenceCards,
                   card: sentenceCards.card ?? displayedQuestion.current,
                 }}
-                disabled={isContinuing || isCardSettling}
+                disabled={isCardSettling}
                 onContinue={continueAfterQuestion}
                 onReturn={() =>
                   transitionCard(
@@ -722,14 +659,7 @@ export function Home({
             </div>
           </div>
         ) : !person ? (
-          <div
-            ref={setCardElement}
-            className="recommendation-empty-refresh"
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerCancel}
-          >
+          <div className="recommendation-empty-refresh">
             <EmptyState
               icon={
                 <img
@@ -739,41 +669,13 @@ export function Home({
                   alt=""
                 />
               }
-              title={
-                recommendationExhausted || recommendations.length > 0
-                  ? "추천을 모두 봤어요"
-                  : "새로운 추천을 준비하고 있어요"
-              }
-              description={"새로운 인연이 준비되면 이곳에서 만날 수 있어요."}
+              title="지금은 더 보여드릴 추천이 없어요"
               action={
-                recommendationExhausted || recommendations.length > 0 ? (
-                  <button
-                    type="button"
-                    className="recommendation-empty-refresh-button"
-                    aria-label="새 추천 목록 생성"
-                    aria-busy={recommendationRefreshing}
-                    disabled={recommendationRefreshing}
-                    onClick={() => void refreshRecommendations()}
-                  >
-                    <svg
-                      viewBox="0 0 24 24"
-                      width="24"
-                      height="24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                      focusable="false"
-                    >
-                      <path d="M20 7v5h-5" />
-                      <path d="M4 17v-5h5" />
-                      <path d="M5.64 5.64a9 9 0 0 1 12.72 0L20 7" />
-                      <path d="M18.36 18.36a9 9 0 0 1-12.72 0L4 17" />
-                    </svg>
-                  </button>
-                ) : null
+                <PixelButton secondary onClick={requestNextRecommendations}>
+                  {recommendationBatchId == null
+                    ? "추천 다시 불러오기"
+                    : "다음 추천 다시 시도"}
+                </PixelButton>
               }
             />
           </div>
@@ -826,10 +728,7 @@ export function Home({
                 index={photoIndex}
                 onSelect={setPhotoIndex}
               />
-              {showSwipeGuide &&
-                Boolean(nextPerson || hasNext || nextBatchReady) && (
-                  <SwipeGuide direction="up" />
-                )}
+              {showSwipeGuide && <SwipeGuide direction="up" />}
               <div className="recommendation-gradient" />
               <div className="recommendation-info">
                 {showSwipeGuide && (
@@ -874,9 +773,7 @@ export function Home({
                   type="button"
                   className="recommendation-profile-link"
                   aria-label={`${person.nickname} 프로필 상세 보기`}
-                  disabled={
-                    Boolean(actionBusy) || isCardSettling || isContinuing
-                  }
+                  disabled={Boolean(actionBusy) || isCardSettling}
                   onClick={() =>
                     navigate(`/profiles/${person.id}?returnTo=/home`)
                   }
@@ -898,8 +795,7 @@ export function Home({
                       disabled={
                         Boolean(actionBusy) ||
                         isCardSettling ||
-                        isContinuing ||
-                        recommendationRefreshing
+                        recommendationTransitioning
                       }
                       aria-busy={actionBusy === busyKey}
                     >
